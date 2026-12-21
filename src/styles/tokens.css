@@ -1,0 +1,70 @@
+/* ============================================
+   设计 Token —— 全局唯一样式来源，禁止页面硬写数值
+   主色：工具蓝 #185FA5
+   ============================================ */
+:root {
+  /* 品牌色 */
+  --tb-primary: #185fa5;
+  --tb-primary-light: #3d7fc4;
+  --tb-primary-dark: #0f4678;
+  --tb-primary-bg: #eaf2fa;
+
+  /* 文本色 */
+  --tb-text-1: #1f2329;
+  --tb-text-2: #4e5769;
+  --tb-text-3: #8f959e;
+
+  /* 背景色 */
+  --tb-bg-1: #ffffff;
+  --tb-bg-2: #f5f7fa;
+  --tb-bg-sidebar: #1e2a3a;
+  --tb-bg-sidebar-hover: #2a3a50;
+  --tb-bg-sidebar-active: #185fa5;
+
+  /* 边框 */
+  --tb-border: #e4e7ed;
+  --tb-border-light: #ebeef5;
+
+  /* 功能色 */
+  --tb-success: #34c77b;
+  --tb-danger: #f56c6c;
+  --tb-warning: #e6a23c;
+  --tb-info: #909399;
+
+  /* 字号 */
+  --tb-font-xs: 12px;
+  --tb-font-sm: 13px;
+  --tb-font-md: 14px;
+  --tb-font-lg: 16px;
+  --tb-font-xl: 20px;
+  --tb-font-xxl: 28px;
+
+  /* 间距 */
+  --tb-space-1: 4px;
+  --tb-space-2: 8px;
+  --tb-space-3: 12px;
+  --tb-space-4: 16px;
+  --tb-space-5: 24px;
+  --tb-space-6: 32px;
+
+  /* 圆角 */
+  --tb-radius-sm: 4px;
+  --tb-radius-md: 8px;
+  --tb-radius-lg: 12px;
+
+  /* 侧边栏宽度 */
+  --tb-sidebar-w: 224px;
+
+  /* 阴影 */
+  --tb-shadow-card: 0 2px 12px rgba(31, 35, 41, 0.06);
+  --tb-shadow-pop: 0 6px 24px rgba(31, 35, 41, 0.12);
+
+  /* Element Plus 主色对齐 */
+  --el-color-primary: #185fa5;
+  --el-color-primary-light-3: #3d7fc4;
+  --el-color-primary-light-5: #6a9cd3;
+  --el-color-primary-light-7: #b4cde8;
+  --el-color-primary-light-8: #d5e4f2;
+  --el-color-primary-light-9: #eaf2fa;
+  --el-color-primary-dark-2: #0f4678;
+}

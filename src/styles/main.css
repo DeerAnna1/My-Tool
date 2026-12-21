@@ -1,0 +1,101 @@
+/* 全局基础样式：引用 token，不出现裸值 */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  width: 100%;
+}
+
+body {
+  font-size: var(--tb-font-md);
+  color: var(--tb-text-1);
+  background: var(--tb-bg-2);
+  font-family: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 通用卡片 */
+.tb-card {
+  background: var(--tb-bg-1);
+  border-radius: var(--tb-radius-lg);
+  box-shadow: var(--tb-shadow-card);
+  padding: var(--tb-space-5);
+}
+
+/* 页面标题 */
+.tb-page-title {
+  font-size: var(--tb-font-xl);
+  font-weight: 600;
+  color: var(--tb-text-1);
+}
+
+.tb-page-sub {
+  font-size: var(--tb-font-sm);
+  color: var(--tb-text-3);
+  margin-top: var(--tb-space-1);
+}
+
+/* 滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--tb-border);
+  border-radius: var(--tb-radius-sm);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 工具内容区通用布局 */
+.tb-tool-layout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tb-space-4);
+  height: 100%;
+  overflow: hidden;
+}
+
+/* 单行省略 */
+.tb-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ============ 长按拖拽排序：移动端体验 ============ */
+/* 阻止 iOS / 安卓长按呼出「拷贝 / 粘贴」选择框与文字选中干扰拖拽
+   （SortableJS 官方移动端注意事项：iOS Safari 必须加 -webkit-user-select: none） */
+.tool-item,
+.kb-item,
+.note-item {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 拖拽视觉反馈。
+   注意：forceFallback 模式下克隆元素由 Sortable 挂到 DOM（可能脱离 scoped 作用域），
+   这些类必须写在全局样式里才会生效 */
+.drag-sort-ghost {
+  opacity: 0.35;
+}
+
+.drag-sort-chosen {
+  cursor: grabbing;
+}
+
+.drag-sort-fallback {
+  opacity: 0.92;
+  cursor: grabbing !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  transform: scale(1.02);
+}
