@@ -7,34 +7,26 @@
  *   而是「Markdown 源码 + 双向预览」，这样 1. 2. 3. 和 • 这种列表本身就长在语法里，
  *   存进数据库也是纯文本，导出/迁移/搜索都简单。
  * - 图片/音频/视频附件不塞进正文（base64 会让一行数据膨胀到几十 MB），
- *   而是上传到 Storage 的 vault 桶 `{uid}/notes/{noteId}/` 目录，正文只留 `asset:{id}` 占位，
+ *   附件单独存入云端文件存储，正文只留 `asset:{id}` 占位，
  *   渲染前换成临时 blob URL —— 既省数据库体积，也不会因为重新加载而失效。
  * - 录音用浏览器原生 MediaRecorder，录完直接当附件上传，正文插入 <audio controls>。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, reactive } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { CircleCheck, Document, Link, List, Notebook, Search, FullScreen, ScaleToOriginal, MoreFilled, RefreshLeft, RefreshRight, Plus, ArrowDown, QuestionFilled } from '@element-plus/icons-vue'
 import { getRepository } from '@/data/repository'
-import { SCHEMA_SQL } from '@/data/schema'
+import DOMPurify from 'dompurify'
 import type { Note, NoteAttachment, Tool } from '@/data/types'
 import { resolveIcon } from '@/utils/iconMap'
 import { renderMarkdown } from '@/utils/preview'
-import {
-  continueList,
-  indentSelection,
-  markdownSummary,
-  stripLinePrefix,
-  toggleLinePrefix,
-  wrapSelection,
-  type EditResult
-} from '@/utils/markdownEdit'
+import { markdownSummary, wrapSelection, type EditResult } from '@/utils/markdownEdit'
+import { editLines, inlineFormat, smartEnter, NoteHistory, clipboardImage, insertAttachment, taskOffsets, type LineAction } from '@/utils/noteEditor'
+import NoteFind from './NoteFind.vue'
 import { formatTimeFull } from '@/utils/vault'
 
 const props = defineProps<{ tool: Tool }>()
 
-/**
- * 生成符合 uuid v4 的 id：notes.id 是 uuid 列，
- * 若退化成 `id-xxx` 这种字符串，插入会被 Postgres 拒绝（22P02）。
- */
+/** 延续旧备忘录的 UUID 格式，便于导入后继续编辑。 */
 function newId(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -87,29 +79,8 @@ async function load(): Promise<void> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : '加载备忘录失败'
     ElMessage.error(msg)
-    if (needsSchema(msg)) sqlDialog.value = true
   } finally {
     loading.value = false
-  }
-}
-
-/* ---------- 数据表未初始化时的引导（notes 表是新增的，老账号需要补跑一次脚本） ---------- */
-const sqlDialog = ref(false)
-const sqlText = ref(SCHEMA_SQL)
-
-function needsSchema(msg: string): boolean {
-  return msg.includes('数据表尚未初始化') || msg.includes('初始化') || msg.includes('存储桶')
-}
-
-async function copySql(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(sqlText.value)
-    ElMessage.success('SQL 已复制，请到 Supabase → SQL Editor 执行')
-  } catch {
-    const ta = document.getElementById('note-schema-sql') as HTMLTextAreaElement | null
-    ta?.select()
-    document.execCommand('copy')
-    ElMessage.success('SQL 已复制')
   }
 }
 
@@ -126,51 +97,79 @@ function noteTitle(note: Note): string {
 
 /* ==================== 编辑状态 ==================== */
 
-/** 切换备忘录时抑制一次「内容变化 → 自动保存」，否则会白白刷新 updated_at */
-let suppressEdit = false
-
 const title = computed({
   get: () => current.value?.title ?? '',
   set: (v: string) => {
-    if (current.value) current.value.title = v
+    if (!current.value || current.value.title === v) return
+    current.value.title = v
+    markDirty()
   }
 })
 
 const content = computed({
   get: () => current.value?.content ?? '',
   set: (v: string) => {
-    if (current.value) current.value.content = v
+    if (!current.value || current.value.content === v) return
+    const before = beforeInput ?? snapshot()
+    history.record(before, { value: v, ...currentRange() }, inputType)
+    beforeInput = undefined
+    inputType = ''
+    writeText(v)
   }
 })
 
 const charCount = computed(() => content.value.length)
-const saveState = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
+type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+const status = reactive(new Map<string, SaveState>())
+const saveState = computed(() => status.get(activeId.value) ?? 'saved')
+const inflight = new Map<string, Promise<boolean>>()
+const deleting = reactive(new Set<string>())
+const drafts = new Set<string>()
 let saveTimer: number | undefined
+let pendingNote: Note | null = null
 
 function markDirty(): void {
-  if (suppressEdit || !current.value) return
-  saveState.value = 'idle'
-  if (saveTimer) window.clearTimeout(saveTimer)
-  saveTimer = window.setTimeout(() => {
-    void saveNow()
-  }, 900)
+  const note = current.value
+  if (!note || deleting.has(note.id)) return
+  if (pendingNote && pendingNote !== note) void saveNow(pendingNote)
+  pendingNote = note
+  status.set(note.id, 'idle')
+  window.clearTimeout(saveTimer)
+  saveTimer = window.setTimeout(() => { void saveNow(note) }, 900)
 }
 
-async function saveNow(): Promise<void> {
-  const note = current.value
-  if (!note) return
-  const empty = !note.title.trim() && !note.content.trim() && note.attachments.length === 0
-  if (empty) return
-  saveState.value = 'saving'
-  try {
-    const repo = await getRepository()
-    note.updated_at = new Date().toISOString()
-    await repo.upsertNote(note)
-    saveState.value = 'saved'
-  } catch (e) {
-    saveState.value = 'error'
-    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+// Send snapshots in edit order per note, even when an earlier upload is slow.
+async function saveNow(note = current.value): Promise<boolean> {
+  if (!note || !notes.value.includes(note) || deleting.has(note.id)) return false
+  if (pendingNote === note) {
+    window.clearTimeout(saveTimer)
+    pendingNote = null
   }
+  const { id } = note
+  const previous = inflight.get(id)
+  if (drafts.has(id) && !previous && !note.title.trim() && !note.content.trim() && !note.attachments.length) return false
+  const row = { ...note, updated_at: new Date().toISOString() }
+  status.set(id, 'saving')
+  const write = (async () => {
+    if (previous) await previous
+    try {
+      const repo = await getRepository()
+      await repo.upsertNote(row)
+      drafts.delete(id)
+      note.updated_at = row.updated_at
+      return true
+    } catch (e) {
+      ElMessage.error(e instanceof Error ? e.message : '保存失败')
+      return false
+    }
+  })()
+  inflight.set(id, write)
+  const saved = await write
+  if (inflight.get(id) === write) {
+    inflight.delete(id)
+    if (pendingNote !== note) status.set(id, saved ? 'saved' : 'error')
+  }
+  return saved
 }
 
 const saveStateText = computed(() => {
@@ -188,6 +187,8 @@ const updatedText = computed(() => {
 })
 
 async function newNote(): Promise<void> {
+  drawerOpen.value = false
+  if (viewMode.value === 'preview') viewMode.value = 'edit'
   const now = new Date().toISOString()
   const note: Note = {
     id: newId(),
@@ -198,6 +199,8 @@ async function newNote(): Promise<void> {
     created_at: now,
     updated_at: now
   }
+  drafts.add(note.id)
+  status.set(note.id, 'idle')
   notes.value.unshift(note)
   activeId.value = note.id
   keyword.value = ''
@@ -216,16 +219,27 @@ async function removeNote(note: Note): Promise<void> {
     return
   }
   try {
-    const repo = await getRepository()
-    await repo.deleteNote(note.id)
+    deleting.add(note.id)
+    if (pendingNote === note) {
+      window.clearTimeout(saveTimer)
+      pendingNote = null
+    }
+    await inflight.get(note.id)
+    if (!drafts.has(note.id)) {
+      const repo = await getRepository()
+      await repo.deleteNote(note.id)
+    }
+    status.delete(note.id)
+    drafts.delete(note.id)
     notes.value = notes.value.filter((n) => n.id !== note.id)
     if (activeId.value === note.id) {
       activeId.value = filteredNotes.value[0]?.id ?? ''
     }
     ElMessage.success('已删除')
   } catch (e) {
+    status.set(note.id, 'error')
     ElMessage.error(e instanceof Error ? e.message : '删除失败')
-  }
+  } finally { deleting.delete(note.id) }
 }
 
 async function togglePin(note: Note): Promise<void> {
@@ -233,8 +247,7 @@ async function togglePin(note: Note): Promise<void> {
   // 空草稿不落库，置顶也没有意义
   if (!note.title.trim() && !note.content.trim() && note.attachments.length === 0) return
   try {
-    const repo = await getRepository()
-    await repo.upsertNote(note)
+    if (!await saveNow(note)) throw new Error('置顶操作失败')
     ElMessage.success(note.pinned ? '已置顶' : '已取消置顶')
   } catch (e) {
     note.pinned = !note.pinned
@@ -245,109 +258,154 @@ async function togglePin(note: Note): Promise<void> {
 /* ==================== 编辑器：选区与 Markdown 语法 ==================== */
 
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
+const previewRef = ref<HTMLDivElement | null>(null)
+const editor = ref<HTMLDivElement | null>(null)
+const history = reactive(new NoteHistory())
+const focusMode = ref(false)
+const showFind = ref(false)
+const finder = ref<InstanceType<typeof NoteFind>>()
+const initialQuery = ref('')
+const initialPos = ref(0)
+let beforeInput: EditResult | undefined
+let inputType = ''
+let composing: Promise<void> | undefined
+let endComposition: (() => void) | undefined
 
-function focusRange(start: number, end = start): void {
+function finishComposition() {
+  endComposition?.()
+  endComposition = undefined
+  composing = undefined
+}
+
+function beginInput(e: InputEvent | CompositionEvent) {
+  if (e instanceof InputEvent && e.isComposing) return
+  if (e.type === 'compositionstart' && !composing) {
+    composing = new Promise(resolve => { endComposition = resolve })
+  }
+  const type = e instanceof InputEvent ? e.inputType : 'composition'
+  if (type === 'historyUndo' || type === 'historyRedo') {
+    if (e.cancelable) {
+      e.preventDefault()
+      moveHistory(type === 'historyRedo')
+    }
+    return
+  }
+  beforeInput = snapshot()
+  inputType = type
+}
+
+function currentRange() {
   const ta = textareaRef.value
-  if (!ta) return
+  return { start: ta?.selectionStart ?? content.value.length, end: ta?.selectionEnd ?? content.value.length }
+}
+
+function snapshot(): EditResult {
+  return { value: content.value, ...currentRange() }
+}
+
+function focusRange(start: number, end = start, reveal = false): void {
+  const note = current.value
   nextTick(() => {
-    ta.focus()
+    const ta = textareaRef.value
+    if (!ta || current.value !== note || viewMode.value === 'preview') return
+    ta.focus({ preventScroll: true })
     ta.setSelectionRange(start, end)
+    if (!reveal || ta.scrollHeight <= ta.clientHeight) return
+    // A mirror measures wrapped lines too, including long Chinese paragraphs.
+    const mirror = document.createElement('div')
+    const style = getComputedStyle(ta)
+    Object.assign(mirror.style, {
+      position: 'fixed', visibility: 'hidden', pointerEvents: 'none', whiteSpace: 'pre-wrap',
+      top: '0', left: '0', overflowWrap: 'break-word', width: ta.clientWidth + 'px',
+      fontFamily: style.fontFamily, fontSize: style.fontSize, lineHeight: style.lineHeight,
+      padding: style.padding, tabSize: style.tabSize, boxSizing: 'border-box'
+    })
+    mirror.textContent = ta.value.slice(0, start) + '\u200b'
+    document.body.appendChild(mirror)
+    const top = mirror.clientHeight - parseFloat(style.paddingBottom) - parseFloat(style.lineHeight)
+    mirror.remove()
+    if (top < ta.scrollTop || top + parseFloat(style.lineHeight) * 2 > ta.scrollTop + ta.clientHeight) {
+      ta.scrollTop = Math.max(0, top - ta.clientHeight * 0.4)
+    }
   })
 }
 
-/** 当前选区（textarea 失焦后 selectionStart 仍保留，工具栏按钮可以安全调用） */
-function currentRange(): { start: number; end: number } {
-  const ta = textareaRef.value
-  if (!ta) {
-    const len = content.value.length
-    return { start: len, end: len }
-  }
-  return { start: ta.selectionStart, end: ta.selectionEnd }
+function writeText(v: string) {
+  if (!current.value || current.value.content === v) return
+  current.value.content = v
+  markDirty()
+  schedulePreviewRender()
 }
 
-/** 应用一次纯函数编辑结果：写回内容并恢复选区 */
-function applyEdit(edit: EditResult): void {
-  content.value = edit.value
-  focusRange(edit.start, edit.end)
+function applyEdit(edit: EditResult, reveal = true): void {
+  history.record(snapshot(), edit)
+  beforeInput = undefined
+  writeText(edit.value)
+  focusRange(edit.start, edit.end, reveal)
 }
 
-/** 选区包裹：**粗体**、*斜体*、`代码`、~~删除线~~ */
-function applyWrap(before: string, after: string, placeholder: string): void {
-  const { start, end } = currentRange()
-  applyEdit(wrapSelection(content.value, start, end, before, after, placeholder))
+function moveHistory(redo = false) {
+  const state = history.move(snapshot(), redo)
+  if (!state) return
+  beforeInput = undefined
+  writeText(state.value)
+  focusRange(state.start, state.end, true)
 }
 
-/**
- * 行级标记切换（有序列表 / 无序列表 / 任务列表 / 引用 / 标题）
- * 已在同一标记中 → 取消；否则替换成目标标记
- */
-function applyBlock(make: (i: number) => string, detect: RegExp): void {
-  const { start, end } = currentRange()
-  applyEdit(toggleLinePrefix(content.value, start, end, make, detect))
+function decorate(marker: string, label: string) {
+  applyEdit(inlineFormat(snapshot(), marker, label))
+}
+function formatLines(action: LineAction) {
+  applyEdit(editLines(snapshot(), action))
 }
 
-const olDetect = /^\s*\d+[.)]\s+/
-const ulDetect = /^\s*[-*+]\s+(?!\[[ xX]\]\s)/
-const taskDetect = /^\s*[-*+]\s+\[[ xX]\]\s+/
-const quoteDetect = /^\s*>\s?/
-const headingDetect = /^\s*#{1,6}\s+/
-
-function insertOrderedList(): void {
-  applyBlock((i) => `${i + 1}. `, olDetect)
-}
-function insertBulletList(): void {
-  applyBlock(() => '- ', ulDetect)
-}
-function insertTaskList(): void {
-  applyBlock(() => '- [ ] ', taskDetect)
-}
-function insertQuote(): void {
-  applyBlock(() => '> ', quoteDetect)
-}
-function insertHeading(level: 1 | 2 | 3): void {
-  applyBlock(() => '#'.repeat(level) + ' ', headingDetect)
-}
-function insertPlain(): void {
-  const { start, end } = currentRange()
-  applyEdit(stripLinePrefix(content.value, start, end))
-}
-
-/** 下拉菜单的命令统一入口：数字表示标题级别，'p' 表示还原正文 */
-function onHeadingCommand(cmd: number | string): void {
-  if (cmd === 1 || cmd === 2 || cmd === 3) insertHeading(cmd)
-  else insertPlain()
-}
-
-/** 在光标处插入片段 */
 function insertSnippet(text: string): void {
-  const ta = textareaRef.value
-  const val = content.value
-  if (!ta) {
-    content.value = val + text
+  const { start, end, value } = snapshot()
+  const pos = start + text.length
+  applyEdit({ value: value.slice(0, start) + text + value.slice(end), start: pos, end: pos })
+}
+
+function insertCodeBlock() {
+  const { value, start, end } = snapshot()
+  applyEdit(wrapSelection(value, start, end, '\n```\n', '\n```\n', '在此输入代码'))
+}
+
+function openFind() {
+  if (showFind.value) {
+    finder.value?.focus()
     return
   }
-  const start = ta.selectionStart
-  const end = ta.selectionEnd
-  content.value = val.slice(0, start) + text + val.slice(end)
-  focusRange(start + text.length)
+  const { start, end, value } = snapshot()
+  const selected = value.slice(start, end)
+  initialPos.value = start
+  initialQuery.value = selected.length <= 512 && !selected.includes('\n') ? selected : ''
+  if (viewMode.value === 'preview') viewMode.value = 'edit'
+  showFind.value = true
 }
 
-function insertDivider(): void {
-  insertSnippet('\n---\n\n')
+function closeFind() {
+  showFind.value = false
+  textareaRef.value?.focus({ preventScroll: true })
 }
 
-function insertCodeBlock(): void {
-  const ta = textareaRef.value
-  if (!ta) return
-  const start = ta.selectionStart
-  const end = ta.selectionEnd
-  const val = content.value
-  const selected = val.slice(start, end)
-  const body = selected || '在此输入代码'
-  insertSnippet('\n```\n' + body + '\n```\n')
+function toggleFocus() {
+  focusMode.value = !focusMode.value
+  nextTick(() => {
+    const el = viewMode.value === 'preview' ? previewRef.value : textareaRef.value
+    el?.focus({ preventScroll: true })
+  })
 }
+
+const shortcuts = [
+  ['撤销 / 重做', 'Z / Shift + Z'], ['保存', 'S'], ['查找替换', 'F'], ['下一处 / 上一处', 'G / Shift + G'],
+  ['粗体 / 斜体', 'B / I'], ['链接', 'K'], ['勾选待办', 'Enter'], ['有序 / 无序列表', 'Shift + 7 / 8']
+]
+const shortcutHelp = ref(false)
+const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
 
 async function insertLink(): Promise<void> {
+  const note = current.value
+  const { value, start, end } = snapshot()
   let url = ''
   try {
     const res = await ElMessageBox.prompt('粘贴网址（可留空，稍后补）', '插入链接', {
@@ -361,9 +419,8 @@ async function insertLink(): Promise<void> {
   }
   if (!url) url = 'https://'
   if (!/^https?:\/\//i.test(url) && !url.startsWith('mailto:')) url = 'https://' + url
-  const ta = textareaRef.value
-  const selected = ta ? content.value.slice(ta.selectionStart, ta.selectionEnd) : ''
-  applyWrap('[', `](${url})`, selected || '链接文字')
+  if (current.value !== note || content.value !== value) return
+  applyEdit(wrapSelection(value, start, end, '[', `](${url})`, '链接文字'))
 }
 
 /** 表格模板：3 列 1 行空白，表头可直接改 */
@@ -376,55 +433,80 @@ function insertTable(): void {
 type AssetKind = 'image' | 'video' | 'audio'
 
 const assetInput = ref<HTMLInputElement | null>(null)
-const pendingKind = ref<AssetKind>('image')
-const assetBusy = ref(false)
+let pickedFor: { note: Note; origin: EditResult; kind: AssetKind } | undefined
+const uploadCount = ref(0)
+const assetBusy = computed(() => uploadCount.value > 0)
+
+function pasteImage(e: ClipboardEvent) {
+  const file = clipboardImage(e.clipboardData)
+  if (!file || !current.value || e.defaultPrevented) return
+  e.preventDefault()
+  void insertAsset(file, 'image', current.value, snapshot())
+}
 
 function pickAsset(kind: AssetKind): void {
   if (!current.value) {
     ElMessage.warning('请先新建或选择一条备忘录')
     return
   }
-  pendingKind.value = kind
-  assetInput.value?.click()
+  if (!assetInput.value) return
+  pickedFor = { note: current.value, origin: snapshot(), kind }
+  assetInput.value.accept = kind + '/*'
+  assetInput.value.click()
 }
 
 function onAssetPick(e: Event): void {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (file) void insertAsset(file, pendingKind.value)
+  const target = pickedFor
+  pickedFor = undefined
+  if (file && target) void insertAsset(file, target.kind, target.note, target.origin)
 }
 
 function assetSnippet(att: NoteAttachment, kind: AssetKind): string {
-  if (kind === 'image') return `\n![${att.name}](asset:${att.id})\n`
+  if (kind === 'image') return `\n![${att.name.replace(/[\[\]<>\\\r\n]/g, '_')}](asset:${att.id})\n`
   if (kind === 'video') {
     return `\n<video controls playsinline src="asset:${att.id}" style="max-width:100%;border-radius:8px"></video>\n`
   }
   return `\n<audio controls src="asset:${att.id}" style="width:100%;max-width:420px"></audio>\n`
 }
 
-async function insertAsset(file: File, kind: AssetKind): Promise<void> {
-  const note = current.value
-  if (!note) return
-  assetBusy.value = true
+async function insertAsset(file: File, kind: AssetKind, note: Note, origin: EditResult): Promise<void> {
+  if (!notes.value.includes(note) || deleting.has(note.id)) return
+  uploadCount.value++
   try {
     const repo = await getRepository()
     const att = await repo.uploadNoteAsset(note.id, file)
+    // Let the IME commit its pending text before restoring a caret or changing the body.
+    if (current.value === note && composing) await composing
+    if (!notes.value.includes(note) || deleting.has(note.id)) return
+    const snippet = assetSnippet(att, kind)
+    const active = current.value === note && !disposed
+    const before = active ? snapshot() : { ...origin, value: note.content }
+    const edit = insertAttachment(origin, before, snippet)
     note.attachments = [...note.attachments, att]
-    insertSnippet(assetSnippet(att, kind))
-    await saveNow()
-    ElMessage.success('附件已插入')
+    if (active) {
+      if (document.activeElement === textareaRef.value) applyEdit(edit)
+      else {
+        history.record(before, edit)
+        writeText(edit.value)
+        await nextTick()
+        if (current.value === note) textareaRef.value?.setSelectionRange(edit.start, edit.end)
+      }
+    } else note.content = edit.value
+    if (await saveNow(note)) ElMessage.success(active ? '附件已插入' : '附件已保存到原备忘录')
   } catch (e) {
     const msg = e instanceof Error ? e.message : '附件上传失败'
     ElMessage.error(msg)
-    if (needsSchema(msg)) sqlDialog.value = true
   } finally {
-    assetBusy.value = false
+    uploadCount.value--
   }
 }
 
 /* ==================== 录音 ==================== */
 
+let disposed = false
 const recording = ref(false)
 const recordSeconds = ref(0)
 const micBusy = ref(false)
@@ -453,7 +535,9 @@ function pickAudioMime(): string {
 }
 
 async function startRecord(): Promise<void> {
-  if (!current.value) {
+  const target = current.value
+  const origin = snapshot()
+  if (!target) {
     ElMessage.warning('请先新建或选择一条备忘录')
     return
   }
@@ -464,6 +548,10 @@ async function startRecord(): Promise<void> {
   micBusy.value = true
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    if (disposed || !notes.value.includes(target)) {
+      stream.getTracks().forEach(t => t.stop())
+      return
+    }
     recordStream = stream
     const mime = pickAudioMime()
     recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
@@ -472,7 +560,7 @@ async function startRecord(): Promise<void> {
       if (ev.data.size > 0) recordChunks.push(ev.data)
     }
     recorder.onstop = () => {
-      void finishRecord()
+      void finishRecord(target, origin)
     }
     recorder.start()
     recording.value = true
@@ -501,8 +589,7 @@ function stopRecord(): void {
   if (recorder && recorder.state !== 'inactive') recorder.stop()
 }
 
-async function finishRecord(): Promise<void> {
-  const note = current.value
+async function finishRecord(note: Note, origin: EditResult): Promise<void> {
   const mime = recorder?.mimeType || 'audio/webm'
   recording.value = false
   recorder = null
@@ -518,7 +605,7 @@ async function finishRecord(): Promise<void> {
   const pad = (n: number) => String(n).padStart(2, '0')
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
   const file = new File([blob], `录音-${stamp}.${ext}`, { type: mime })
-  await insertAsset(file, 'audio')
+  if (notes.value.includes(note)) await insertAsset(file, 'audio', note, origin)
 }
 
 function toggleRecord(): void {
@@ -529,10 +616,11 @@ function toggleRecord(): void {
 /* ==================== 预览 ==================== */
 
 const viewMode = ref<'edit' | 'split' | 'preview'>(
-  (localStorage.getItem('note_view_mode') as 'edit' | 'split' | 'preview') || 'split'
+  (localStorage.getItem('note_view_mode') as 'edit' | 'split' | 'preview') || (window.matchMedia('(max-width: 768px)').matches ? 'edit' : 'split')
 )
 
 function setViewMode(mode: 'edit' | 'split' | 'preview'): void {
+  if (mode === 'preview') showFind.value = false
   viewMode.value = mode
   localStorage.setItem('note_view_mode', mode)
 }
@@ -544,55 +632,107 @@ let previewTimer: number | undefined
 /** asset id → 临时 blob URL（同一附件只下载一次） */
 const assetUrls = new Map<string, string>()
 
-/** 轻量白名单清洗：只去掉可执行内容，保留图片/音视频/表格等标签 */
-function sanitizeHtml(html: string): string {
-  return html
-    .replace(/<\s*(script|iframe|object|embed|link|meta|base|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
-    .replace(/<\s*(script|iframe|object|embed|link|meta|base|style)\b[^>]*\/?>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*"[^"]*"/gi, '')
-    .replace(/\son[a-z]+\s*=\s*'[^']*'/gi, '')
-    .replace(/\son[a-z]+\s*=\s*[^\s>]+/gi, '')
-    .replace(/javascript:/gi, '')
+/** 预览保留 Markdown 表格、图片和录音。只给媒体标签恢复本站已下载的附件地址。 */
+function sanitizeHtml(html: string, md: string): string {
+  const marked = html.replace(/\bsrc=(["'])asset:([a-z0-9-]+)\1/gi, 'src="#note-asset-$2"')
+  const clean = DOMPurify.sanitize(marked, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'option', 'template'],
+    FORBID_ATTR: ['style', 'srcset', 'autoplay', 'formaction', 'data-task-offset'],
+    RETURN_DOM_FRAGMENT: true
+  })
+  const container = document.createElement('div')
+  if (!clean) return ''
+  container.append(clean)
+  for (const media of container.querySelectorAll('img, video, audio, source')) {
+    const src = media.getAttribute('src')
+    if (src?.startsWith('#note-asset-')) {
+      const url = assetUrls.get(src.slice('#note-asset-'.length))
+      if (url) media.setAttribute('src', url)
+      else media.removeAttribute('src')
+    }
+  }
+  const boxes = Array.from(container.querySelectorAll<HTMLInputElement>('li input[type="checkbox"][disabled]'))
+  const offsets = taskOffsets(md, boxes.map(box => box.checked))
+  offsets.forEach((offset, i) => {
+    const box = boxes[i]
+    box.disabled = false
+    box.dataset.taskOffset = String(offset)
+    const label = box.parentElement?.textContent?.trim().split('\n')[0].slice(0, 60)
+    box.setAttribute('aria-label', label || '待办 ' + (i + 1))
+    box.title = '勾选或取消待办'
+    box.closest('li')?.classList.add('check-item')
+  })
+  return container.innerHTML
+}
+
+let previewSource = ''
+function togglePreviewTask(event: Event) {
+  const box = event.target
+  if (!(box instanceof HTMLInputElement) || box.type !== 'checkbox' || !box.dataset.taskOffset) return
+  const i = Number(box.dataset.taskOffset)
+  const before = snapshot()
+  // 预览异步刷新。正文已经改变时不能沿用旧位置。
+  if (!current.value || composing || before.value !== previewSource || !/^[ xX]$/.test(before.value[i] ?? '')) {
+    box.checked = !box.checked
+    return
+  }
+  const value = before.value.slice(0, i) + (box.checked ? 'x' : ' ') + before.value.slice(i + 1)
+  history.record(before, { ...before, value })
+  beforeInput = undefined
+  previewSource = value
+  writeText(value)
+  nextTick(() => textareaRef.value?.setSelectionRange(before.start, before.end))
 }
 
 async function renderPreview(): Promise<void> {
   const note = current.value
+  const seq = ++previewSeq
+  previewLoading.value = false
   if (!note) {
     previewHtml.value = ''
     return
   }
-  const seq = ++previewSeq
-  previewLoading.value = false
-  let md = note.content
+  const md = note.content
   const ids = Array.from(new Set(Array.from(md.matchAll(/asset:([0-9a-zA-Z-]{6,})/g), (m) => m[1])))
   if (ids.length > 0) {
     previewLoading.value = true
     const repo = await getRepository()
-    const resolved = new Map<string, string>()
     for (const id of ids) {
-      const cached = assetUrls.get(id)
-      if (cached) {
-        resolved.set(id, cached)
-        continue
-      }
+      if (assetUrls.has(id)) continue
       const att = note.attachments.find((a) => a.id === id)
       if (!att) continue
       try {
         const blob = await repo.readNoteAsset(att.path)
+        if (seq !== previewSeq) return
         const url = URL.createObjectURL(new Blob([blob], { type: att.mime || blob.type }))
         assetUrls.set(id, url)
-        resolved.set(id, url)
       } catch {
         /* 附件缺失时保持原文，预览里表现为破图，不阻塞其它内容 */
       }
     }
-    for (const [id, url] of resolved) md = md.split(`asset:${id}`).join(url)
     if (seq !== previewSeq) return
     previewLoading.value = false
   }
   const html = await renderMarkdown(md, { breaks: true })
   if (seq !== previewSeq) return
-  previewHtml.value = sanitizeHtml(html)
+  if (md !== current.value?.content) return
+  const focused = document.activeElement
+  const offset = focused instanceof HTMLInputElement && previewRef.value?.contains(focused) ? focused.dataset.taskOffset : null
+  previewSource = md
+  const rendered = sanitizeHtml(html, md)
+  if (previewHtml.value === rendered) {
+    // 勾选后立即撤销的两次修改可能合并成一次渲染，此时只需校正浏览器本地状态。
+    previewRef.value?.querySelectorAll<HTMLInputElement>('input[data-task-offset]').forEach(box => {
+      box.checked = md[Number(box.dataset.taskOffset)]?.toLowerCase() === 'x'
+    })
+  }
+  previewHtml.value = rendered
+  if (offset) nextTick(() => {
+    if (document.activeElement === document.body && seq === previewSeq) {
+      previewRef.value?.querySelector<HTMLInputElement>('input[data-task-offset="' + offset + '"]')?.focus({ preventScroll: true })
+    }
+  })
 }
 
 function schedulePreviewRender(): void {
@@ -604,77 +744,87 @@ function schedulePreviewRender(): void {
 
 /* ==================== 键盘行为 ==================== */
 
-function onKeydown(e: KeyboardEvent): void {
-  const ta = textareaRef.value
-  if (!ta) return
-
-  if (e.metaKey || e.ctrlKey) {
-    const k = e.key.toLowerCase()
-    if (k === 'b') {
-      e.preventDefault()
-      applyWrap('**', '**', '粗体文字')
-      return
-    }
-    if (k === 'i') {
-      e.preventDefault()
-      applyWrap('*', '*', '斜体文字')
-      return
-    }
-    if (k === 'k') {
-      e.preventDefault()
-      void insertLink()
-      return
-    }
-    if (k === 's') {
-      e.preventDefault()
-      void saveNow()
-      return
-    }
-  }
-
-  if (e.key === 'Tab') {
-    e.preventDefault()
-    indentLines(e.shiftKey ? -1 : 1)
+function editorKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return
+  if (e.key === 'Escape') {
+    if (showFind.value) closeFind()
+    else if (focusMode.value) toggleFocus()
+    else if (e.target === textareaRef.value) editor.value?.focus()
     return
   }
-
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    handleListEnter(e)
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+  switch (e.key.toLowerCase()) {
+    case 's': e.preventDefault(); void saveNow(); break
+    case 'f': e.preventDefault(); openFind(); break
+    case 'g':
+      if (showFind.value) {
+        e.preventDefault()
+        finder.value?.jump(e.shiftKey ? -1 : 1)
+      }
   }
 }
 
-/** Enter 自动续写列表标记：1. → 2.；- → -；- [ ] → - [ ]。空项回车则退出列表 */
-function handleListEnter(e: KeyboardEvent): void {
-  const ta = textareaRef.value
-  if (!ta) return
-  const edit = continueList(content.value, ta.selectionStart, ta.selectionEnd)
-  if (!edit) return
-  e.preventDefault()
-  applyEdit(edit)
+let nativeEnter = false
+function onKeydown(e: KeyboardEvent) {
+  nativeEnter = e.key === 'Enter'
+  if (e.isComposing || e.keyCode === 229 || e.altKey) return
+  if (e.metaKey || e.ctrlKey) {
+    switch (e.key.toLowerCase()) {
+      case 'z': e.preventDefault(); moveHistory(e.shiftKey); return
+      case 'y': e.preventDefault(); moveHistory(true); return
+      case 'b': e.preventDefault(); decorate('**', '粗体文字'); return
+      case 'i': e.preventDefault(); decorate('*', '斜体文字'); return
+      case 'k': e.preventDefault(); void insertLink(); return
+      case 'enter': e.preventDefault(); formatLines('check'); return
+    }
+    if (e.shiftKey && (e.code === 'Digit7' || e.code === 'Digit8')) {
+      e.preventDefault()
+      formatLines(e.code === 'Digit7' ? 'ordered' : 'bullet')
+    }
+    return
+  }
+  if (e.key === 'Tab') {
+    e.preventDefault()
+    formatLines(e.shiftKey ? 'outdent' : 'indent')
+  }
+  if (e.key === 'Enter' && !e.shiftKey) {
+    const edit = smartEnter(snapshot())
+    if (edit) {
+      e.preventDefault()
+      applyEdit(edit)
+    }
+  }
 }
 
-/** Tab / Shift+Tab 调整整段缩进（列表层级） */
-function indentLines(dir: 1 | -1): void {
-  const { start, end } = currentRange()
-  applyEdit(indentSelection(content.value, start, end, dir))
+// Some mobile keyboards send only beforeinput instead of a usable Enter keydown.
+function onBeforeInput(e: InputEvent) {
+  const keyboardHandled = nativeEnter
+  nativeEnter = false
+  if (!keyboardHandled && !e.isComposing && e.cancelable && ['insertParagraph', 'insertLineBreak'].includes(e.inputType)) {
+    const edit = smartEnter(snapshot())
+    if (edit) {
+      e.preventDefault()
+      applyEdit(edit)
+      return
+    }
+  }
+  beginInput(e)
 }
 
 /* ==================== 监听 ==================== */
 
-// 先注册切换监听：切换时先把 suppressEdit 置真，避免内容 watcher 触发多余保存
-watch(activeId, async () => {
-  suppressEdit = true
-  saveState.value = 'idle'
-  await nextTick()
+watch(activeId, () => {
+  if (pendingNote && pendingNote !== current.value) void saveNow(pendingNote)
+  finishComposition()
+  history.clear()
+  beforeInput = undefined
+  inputType = ''
+  showFind.value = false
+  if (!current.value) focusMode.value = false
+  previewHtml.value = ''
+  if (previewRef.value) previewRef.value.scrollTop = 0
+  if (previewTimer) window.clearTimeout(previewTimer)
   void renderPreview()
-  await nextTick()
-  suppressEdit = false
-})
-
-watch(title, () => markDirty())
-watch(content, () => {
-  markDirty()
-  schedulePreviewRender()
 })
 
 watch(
@@ -686,6 +836,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  disposed = true
+  finishComposition()
   if (saveTimer) window.clearTimeout(saveTimer)
   if (previewTimer) window.clearTimeout(previewTimer)
   if (recordTimer) window.clearInterval(recordTimer)
@@ -693,179 +845,182 @@ onBeforeUnmount(() => {
   releaseStream()
   for (const url of assetUrls.values()) URL.revokeObjectURL(url)
   assetUrls.clear()
-  // 离开页面前兜底保存一次，避免最后一个防抖窗口内的输入丢失
-  void saveNow()
+  previewSeq++
+  // 只刷新已编辑的条目。查看历史笔记后离开不应改写旧数据及时间戳。
+  if (pendingNote) void saveNow(pendingNote)
 })
 </script>
 
 <template>
   <div class="note-tool tb-tool-layout">
-    <div class="note-header">
-      <div>
-        <div class="tb-page-title">📝 {{ tool.name }}</div>
-      </div>
+    <div class="note-header" :inert="focusMode">
+      <h1 class="tb-page-title">{{ tool.name }}</h1>
       <div class="note-header-ops">
-        <el-input
-          v-model="keyword"
-          class="note-search"
-          placeholder="搜索标题或内容"
-          clearable
-          size="small"
-          :prefix-icon="resolveIcon('Search')"
-        />
-        <el-button class="note-drawer-toggle" :icon="resolveIcon('Expand')" @click="drawerOpen = true">
+        <el-button class="note-drawer-toggle" :icon="List" aria-label="搜索和查看备忘录列表" :aria-expanded="drawerOpen" @click="drawerOpen = true">
           列表
         </el-button>
-        <el-button type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建备忘录</el-button>
+        <el-button type="primary" :icon="resolveIcon('Plus')" :disabled="loading" @click="newNote">新建<span class="note-desktop">备忘录</span></el-button>
       </div>
     </div>
 
     <div class="note-content">
-      <!-- 移动端抽屉遮罩 -->
       <div v-if="drawerOpen" class="note-backdrop" @click="drawerOpen = false" />
-      <!-- 左侧列表 -->
-      <div class="note-list" :class="{ open: drawerOpen }" v-loading="loading">
+      <section class="note-list tb-card" :inert="focusMode" :class="{ open: drawerOpen }" v-loading="loading" aria-label="备忘录列表" @keydown.esc="drawerOpen = false">
         <div class="note-list-top">
-          <el-input
-            v-model="keyword"
-            placeholder="搜索标题或内容"
-            clearable
-            size="small"
-            :prefix-icon="resolveIcon('Search')"
-          />
-          <el-button type="primary" size="small" :icon="resolveIcon('Plus')" @click="newNote">新建</el-button>
+          <el-input v-model="keyword" placeholder="搜索标题或内容" aria-label="搜索备忘录" clearable :prefix-icon="Search" />
+          <button type="button" class="op note-close" aria-label="收起列表" @click="drawerOpen = false">
+            <el-icon><component :is="resolveIcon('Close')" /></el-icon>
+          </button>
         </div>
+        <div class="note-count">{{ keyword.trim() ? '搜索结果' : '全部备忘录' }}<span>{{ filteredNotes.length }}</span></div>
         <div class="note-list-inner">
           <div
-            v-for="n in filteredNotes"
-            :key="n.id"
-            class="note-item"
-            :class="{ active: n.id === activeId }"
+            v-for="n in filteredNotes" :key="n.id"
+            class="note-item" :class="{ active: n.id === activeId }"
             @click="selectNote(n)"
           >
             <div class="note-item-head">
-              <el-icon
-                v-if="n.pinned"
-                class="note-pin"
-                :size="13"
-                title="已置顶"
-                @click.stop="togglePin(n)"
-              >
-                <component :is="resolveIcon('StarFilled')" />
-              </el-icon>
-              <span class="note-item-title tb-ellipsis">{{ noteTitle(n) }}</span>
-              <span class="note-item-ops" @click.stop>
-                <el-icon class="op" :title="n.pinned ? '取消置顶' : '置顶'" @click="togglePin(n)">
-                  <component :is="resolveIcon(n.pinned ? 'StarFilled' : 'Star')" />
-                </el-icon>
-                <el-icon class="op danger" title="删除" @click="removeNote(n)">
-                  <component :is="resolveIcon('Delete')" />
-                </el-icon>
-              </span>
+              <button type="button" class="note-item-title tb-ellipsis" :aria-current="n.id === activeId" :title="noteTitle(n)">
+                {{ noteTitle(n) }}
+              </button>
+              <button type="button" class="op" :class="{ pinned: n.pinned }" :aria-pressed="n.pinned"
+                :aria-label="n.pinned ? '取消置顶' : '置顶'" :title="n.pinned ? '取消置顶' : '置顶'" @click.stop="togglePin(n)">
+                <el-icon><component :is="resolveIcon(n.pinned ? 'StarFilled' : 'Star')" /></el-icon>
+              </button>
+              <button type="button" class="op danger" title="删除" aria-label="删除备忘录" @click.stop="removeNote(n)">
+                <el-icon><component :is="resolveIcon('Delete')" /></el-icon>
+              </button>
             </div>
             <div class="note-item-summary">{{ summary(n) }}</div>
-            <div class="note-item-time">{{ formatTimeFull(n.updated_at) }}</div>
+            <time class="note-item-time" :datetime="n.updated_at">{{ formatTimeFull(n.updated_at) }}</time>
+          </div>
+          <div v-if="!loading && !filteredNotes.length" class="note-no-results">
+            <el-icon :size="21"><Search v-if="keyword.trim()" /><Document v-else /></el-icon>
+            {{ keyword.trim() ? '没有匹配的备忘录' : '暂无备忘录' }}
+            <el-button v-if="keyword.trim()" text @click="keyword = ''">清空搜索</el-button>
           </div>
         </div>
-        <el-empty
-          v-if="!loading && filteredNotes.length === 0"
-          :description="notes.length === 0 ? '还没有备忘录，点击「新建」开始' : '没有匹配的内容'"
-          :image-size="72"
-        />
-      </div>
+        <el-button class="note-new-mobile" type="primary" :icon="resolveIcon('Plus')" :disabled="loading" @click="newNote">新建备忘录</el-button>
+      </section>
 
       <!-- 右侧编辑器 -->
-      <div class="note-editor">
+      <div ref="editor" class="note-editor tb-card" :class="{ 'is-focused': focusMode }"
+        tabindex="-1" @keydown="editorKeydown" :inert="deleting.has(activeId)">
         <template v-if="current">
           <div class="note-editor-bar">
             <el-input
               v-model="title"
               class="note-title-input"
-              placeholder="标题（可留空）"
+              placeholder="无标题备忘录" aria-label="备忘录标题"
               maxlength="80"
             />
-            <span class="note-save-state" :class="{ error: saveState === 'error' }">
-              {{ saveStateText }} · {{ charCount }} 字 · 最后更新 {{ updatedText }}
-            </span>
             <span class="note-mode-group">
               <button
                 v-for="m in (['edit', 'split', 'preview'] as const)"
                 :key="m"
-                class="mode-btn"
+                class="mode-btn" type="button" :aria-pressed="viewMode === m"
                 :class="{ active: viewMode === m }"
                 @click="setViewMode(m)"
               >
                 {{ m === 'edit' ? '编辑' : m === 'split' ? '分栏' : '预览' }}
               </button>
             </span>
-            <el-button size="small" plain :icon="resolveIcon('Check')" @click="saveNow">
+            <div class="note-tools">
+              <button class="tb-btn" :aria-pressed="showFind" aria-label="查找替换" :title="'查找替换 ' + mod + '+F'" @click="showFind ? closeFind() : openFind()">
+                <el-icon><Search /></el-icon>
+              </button>
+              <button class="tb-btn" :aria-pressed="focusMode" :aria-label="focusMode ? '退出专注' : '专注模式'" :title="focusMode ? '退出专注 (Esc)' : '专注模式'" @click="toggleFocus">
+                <el-icon><ScaleToOriginal v-if="focusMode"/><FullScreen v-else/></el-icon>
+              </button>
+            </div>
+            <el-button class="save-btn" plain :icon="resolveIcon('Check')" @click="saveNow()" :disabled="saveState === 'saving'">
               保存
             </el-button>
           </div>
 
-          <!-- 工具栏 -->
-          <div class="note-toolbar">
-            <el-dropdown trigger="click" @command="onHeadingCommand">
-              <button class="tb-btn tb-btn-text" title="标题">
-                H<el-icon :size="10"><component :is="resolveIcon('ArrowDown')" /></el-icon>
+          <NoteFind v-if="showFind" ref="finder" :text="content" :selected="initialQuery" :caret="initialPos"
+            @close="closeFind" @select="(a,b) => focusRange(a,b,true)" @replace="applyEdit" />
+
+          <div v-show="viewMode !== 'preview' || recording || assetBusy" class="note-toolbar" role="group" aria-label="格式和附件">
+            <button class="tb-btn" :disabled="!history.canUndo" :title="'撤销 ' + mod + '+Z'" aria-label="撤销" @click="moveHistory()">
+              <el-icon><RefreshLeft /></el-icon>
+            </button>
+            <button class="tb-btn" :disabled="!history.canRedo" :title="'重做 ' + mod + '+Shift+Z'" aria-label="重做" @click="moveHistory(true)">
+              <el-icon><RefreshRight /></el-icon>
+            </button>
+            <span class="tb-sep" />
+            <el-dropdown trigger="click" max-height="60vh" @command="formatLines">
+              <button class="tb-btn tb-btn-text" title="段落样式" aria-label="段落样式">
+                H<el-icon :size="10"><ArrowDown /></el-icon>
               </button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item :command="1">一级标题</el-dropdown-item>
-                  <el-dropdown-item :command="2">二级标题</el-dropdown-item>
-                  <el-dropdown-item :command="3">三级标题</el-dropdown-item>
-                  <el-dropdown-item command="p" divided>正文</el-dropdown-item>
+                  <el-dropdown-item command="plain">正文</el-dropdown-item>
+                  <el-dropdown-item command="h1">一级标题</el-dropdown-item>
+                  <el-dropdown-item command="h2">二级标题</el-dropdown-item>
+                  <el-dropdown-item command="h3">三级标题</el-dropdown-item>
+                  <el-dropdown-item command="quote" divided>引用</el-dropdown-item>
+                  <el-dropdown-item command="ordered">有序列表</el-dropdown-item>
+                  <el-dropdown-item command="bullet">无序列表</el-dropdown-item>
+                  <el-dropdown-item command="task">任务列表</el-dropdown-item>
+                  <el-dropdown-item command="indent" divided>增加缩进</el-dropdown-item>
+                  <el-dropdown-item command="outdent">减少缩进</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
-
+            <button class="tb-btn tb-bold" aria-label="粗体" :title="'粗体 ' + mod + '+B'" @click="decorate('**', '粗体文字')">B</button>
+            <button class="tb-btn tb-italic wide" aria-label="斜体" :title="'斜体 ' + mod + '+I'" @click="decorate('*', '斜体文字')">I</button>
+            <button class="tb-btn tb-strike wide" title="删除线" aria-label="删除线" @click="decorate('~~', '删除文字')">S</button>
+            <button class="tb-btn tb-code wide" title="行内代码" aria-label="行内代码" @click="decorate('`', 'code')">&lt;/&gt;</button>
+            <span class="tb-sep wide" />
+            <button class="tb-btn tb-btn-text wide" title="有序列表" aria-label="有序列表" @click="formatLines('ordered')">1.</button>
+            <button class="tb-btn wide" title="无序列表" aria-label="无序列表" @click="formatLines('bullet')"><el-icon><List /></el-icon></button>
+            <button class="tb-btn tb-task" title="任务列表" aria-label="任务列表" @click="formatLines('task')">☑</button>
+            <button class="tb-btn wide" :title="'插入链接 ' + mod + '+K'" aria-label="插入链接" @click="insertLink"><el-icon><Link /></el-icon></button>
             <span class="tb-sep" />
-
-            <button class="tb-btn tb-bold" title="粗体 Ctrl+B" @click="applyWrap('**', '**', '粗体文字')">B</button>
-            <button class="tb-btn tb-italic" title="斜体 Ctrl+I" @click="applyWrap('*', '*', '斜体文字')">I</button>
-            <button class="tb-btn tb-strike" title="删除线" @click="applyWrap('~~', '~~', '删除文字')">S</button>
-            <button class="tb-btn tb-code" title="行内代码" @click="applyWrap('`', '`', 'code')">&lt;/&gt;</button>
-            <button class="tb-btn tb-italic" title="代码块" @click="insertCodeBlock">{ }</button>
-
-            <span class="tb-sep" />
-
-            <button class="tb-btn tb-btn-text" title="有序列表（1. 2. 3.）" @click="insertOrderedList">1.</button>
-            <button class="tb-btn" title="无序列表（•）" @click="insertBulletList">•</button>
-            <button class="tb-btn tb-btn-text" title="任务列表（复选框）" @click="insertTaskList">☑</button>
-            <button class="tb-btn" title="引用" @click="insertQuote">❝</button>
-            <button class="tb-btn" title="表格" @click="insertTable">▦</button>
-            <button class="tb-btn" title="分割线" @click="insertDivider">—</button>
-            <button class="tb-btn" title="插入链接 Ctrl+K" @click="insertLink">🔗</button>
-
-            <span class="tb-sep" />
-
-            <button class="tb-btn" title="插入图片" :disabled="assetBusy" @click="pickAsset('image')">
-              <el-icon :size="15"><component :is="resolveIcon('Picture')" /></el-icon>
+            <el-dropdown trigger="click" max-height="60vh">
+              <button class="tb-btn tb-btn-text" aria-label="插入内容" title="插入内容"><el-icon><Plus /></el-icon>插入</button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item :disabled="assetBusy" @click="pickAsset('image')">图片</el-dropdown-item>
+                  <el-dropdown-item :disabled="assetBusy" @click="pickAsset('video')">视频</el-dropdown-item>
+                  <el-dropdown-item :disabled="assetBusy" @click="pickAsset('audio')">音频</el-dropdown-item>
+                  <el-dropdown-item :disabled="micBusy" @click="toggleRecord">{{ recording ? '停止录音' : '开始录音' }}</el-dropdown-item>
+                  <el-dropdown-item divided @click="insertLink">链接</el-dropdown-item>
+                  <el-dropdown-item @click="insertTable">表格</el-dropdown-item>
+                  <el-dropdown-item @click="insertCodeBlock">代码块</el-dropdown-item>
+                  <el-dropdown-item @click="insertSnippet('\n---\n\n')">分割线</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <el-dropdown trigger="click" max-height="60vh">
+              <button class="tb-btn" title="更多编辑工具" aria-label="更多编辑工具"><el-icon><MoreFilled /></el-icon></button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item @click="formatLines('check')">切换待办状态</el-dropdown-item>
+                  <el-dropdown-item @click="decorate('*', '斜体文字')">斜体</el-dropdown-item>
+                  <el-dropdown-item @click="decorate('~~', '删除文字')">删除线</el-dropdown-item>
+                  <el-dropdown-item @click="decorate('`', 'code')">行内代码</el-dropdown-item>
+                  <el-dropdown-item divided :icon="QuestionFilled" @click="shortcutHelp = true">快捷键</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <button v-if="recording" class="tb-btn tb-record recording" title="停止录音" @click="toggleRecord">
+              <el-icon><component :is="resolveIcon('VideoPause')" /></el-icon>停止 {{ recordClock }}
             </button>
-            <button class="tb-btn" title="插入视频" :disabled="assetBusy" @click="pickAsset('video')">
-              <el-icon :size="15"><component :is="resolveIcon('VideoCamera')" /></el-icon>
-            </button>
-            <button class="tb-btn" title="插入音频" :disabled="assetBusy" @click="pickAsset('audio')">
-              <el-icon :size="15"><component :is="resolveIcon('Headset')" /></el-icon>
-            </button>
-
-            <span class="tb-sep" />
-
-            <button
-              class="tb-btn tb-record"
-              :class="{ recording }"
-              :title="recording ? '停止录音' : '点击开始录音'"
-              :disabled="micBusy"
-              @click="toggleRecord"
-            >
-              <el-icon :size="15">
-                <component :is="resolveIcon(recording ? 'VideoPause' : 'Microphone')" />
-              </el-icon>
-              <span>{{ recording ? `停止 ${recordClock}` : '录音' }}</span>
-            </button>
-
             <span v-if="assetBusy" class="tb-hint">附件上传中…</span>
           </div>
+
+          <el-dialog v-model="shortcutHelp" append-to-body width="410px" title="编辑快捷键">
+            <div class="shortcut-row" v-for="[label, keys] in shortcuts" :key="label">
+              <span>{{ label }}</span><kbd>{{ keys.split(' / ').map(k => mod + ' + ' + k).join(' / ') }}</kbd>
+            </div>
+            <div class="shortcut-row"><span>增加 / 减少缩进</span><kbd>Tab / Shift + Tab</kbd></div>
+            <div class="shortcut-row"><span>关闭查找或退出专注</span><kbd>Esc</kbd></div>
+            <div class="shortcut-row"><span>粘贴截图</span><kbd>{{ mod }} + V</kbd></div>
+            <p class="shortcut-note">正文中粘贴纯图片会上传至当前备忘录，单张上限 25 MB。带文字时按文本粘贴。</p>
+            <p class="shortcut-note">在预览区点击待办框可直接更新正文。列表内回车继续，空项回车退出。Shift + Enter 仅换行。正文中按 Esc 后可用 Tab 切换控件。</p>
+          </el-dialog>
 
           <input ref="assetInput" type="file" hidden @change="onAssetPick" />
 
@@ -873,257 +1028,196 @@ onBeforeUnmount(() => {
           <div class="note-body" :class="`mode-${viewMode}`">
             <textarea
               v-show="viewMode !== 'preview'"
-              ref="textareaRef"
+              ref="textareaRef" :key="activeId"
+              @beforeinput="onBeforeInput" @compositionstart="beginInput" @paste="pasteImage"
+              @compositionend="finishComposition" @blur="finishComposition"
               v-model="content"
               class="note-textarea"
               spellcheck="false"
-              placeholder="开始写点什么…&#10;&#10;支持 Markdown：&#10;1. 有序列表&#10;- 无序列表&#10;- [ ] 任务列表&#10;| 表格 | 也可以 |"
-              @keydown="onKeydown"
+              aria-label="备忘录正文"
+              placeholder="写下此刻的想法…&#10;&#10;支持 Markdown 格式"
+              @keydown="onKeydown" @keyup="nativeEnter = false"
             />
             <div
               v-show="viewMode !== 'edit'"
-              class="note-preview"
+              ref="previewRef" class="note-preview" role="region" tabindex="0" aria-label="内容预览"
               :class="{ 'is-loading': previewLoading }"
-              v-html="previewHtml"
+              @change="togglePreviewTask" v-html="previewHtml"
             />
+          </div>
+          <div class="note-status">
+            <span class="note-save-state" role="status" :class="{ error: saveState === 'error' }">
+              <el-icon v-if="saveState === 'saved'"><CircleCheck /></el-icon>
+              {{ saveStateText }}
+            </span>
+            <span>{{ charCount }} 字</span>
+            <span class="updated tb-ellipsis" :title="updatedText">更新于 {{ updatedText }}</span>
           </div>
         </template>
 
-        <el-empty v-else description="从左侧选择一条备忘录，或点击「新建」" class="note-empty" />
+        <div v-else-if="!loading" class="note-empty">
+          <div class="note-paper"><el-icon :size="36"><Notebook /></el-icon></div>
+          <h2>{{ notes.length ? '请选择一条备忘录' : '写下第一条备忘录' }}</h2>
+          <p>支持 Markdown、图片和录音</p>
+          <el-button type="primary" :icon="resolveIcon('Plus')" :disabled="loading" @click="newNote">新建备忘录</el-button>
+        </div>
       </div>
     </div>
 
-    <!-- 数据表未初始化引导（notes 表是本次新增的） -->
-    <el-dialog v-model="sqlDialog" title="需要在 Supabase 补跑一次初始化脚本" width="680px">
-      <p class="sql-tip">
-        备忘录需要一张 <code>notes</code> 表（存正文与附件清单）。附件本体沿用已有的
-        <code>vault</code> 私有桶，不用额外建桶。请复制下面的脚本，到
-        <b>Supabase → SQL Editor</b> 执行一次（可重复执行，不会报错）：
-      </p>
-      <textarea id="note-schema-sql" class="sql-box" :value="sqlText" readonly rows="14" />
-      <p class="sql-tip sql-tip-sub">
-        脚本里同时包含建表、行级安全策略与已有的桶策略，直接整段执行即可。
-      </p>
-      <template #footer>
-        <el-button @click="sqlDialog = false">稍后再说</el-button>
-        <el-button type="primary" @click="copySql">复制 SQL</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
 <style scoped>
-.note-tool {
-  position: relative;
-}
-
-.note-header {
+.note-tool { position: relative; }
+.note-header, .note-header-ops, .note-list-top, .note-item-head, .note-status {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
+  align-items: center;
+  gap: var(--tb-space-2);
 }
-
+.note-header { justify-content: space-between; flex-shrink: 0; }
+.note-header-ops :deep(.el-button + .el-button) { margin-left: 0; }
 .note-content {
   flex: 1;
   min-height: 0;
   display: flex;
   gap: var(--tb-space-4);
+  padding: 1px 2px 3px;
 }
-
-/* ---------- 左侧列表 ---------- */
-.note-list {
-  width: 288px;
-  flex-shrink: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  padding: var(--tb-space-3);
+.note-list, .note-editor {
   display: flex;
   flex-direction: column;
-  gap: var(--tb-space-2);
+  min-height: 0;
   overflow: hidden;
 }
-
-/* 桌面端搜索/新建都在页头一行，列表顶部行只在移动端抽屉里出现 */
-.note-list-top {
-  display: none;
-  align-items: center;
-  gap: var(--tb-space-2);
+.note-list {
+  width: clamp(240px, 21vw, 310px);
   flex-shrink: 0;
+  gap: 12px;
+  padding: 12px;
 }
-
-.note-list-top :deep(.el-button) {
-  flex-shrink: 0;
-  padding-inline: 10px;
-}
-
-/* 页头右侧操作区：搜索 + 列表(移动端) + 新建 */
-.note-header-ops {
+.note-list-top :deep(.el-input__wrapper) { min-height: 40px; }
+.note-count {
   display: flex;
   align-items: center;
-  gap: var(--tb-space-2);
+  gap: 8px;
+  margin: 4px 4px 0;
+  font-size: var(--tb-font-sm);
+  color: var(--tb-text-2);
+  font-weight: 550;
 }
-
-.note-search {
-  width: 208px;
-}
-
-.note-list-inner {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-2);
-}
-
+.note-count span { font-size: 13px; font-variant-numeric: tabular-nums; color: var(--tb-text-3); }
+.note-list-inner { flex: 1; min-height: 0; overflow-y: auto; }
 .note-item {
-  padding: var(--tb-space-3);
+  margin-bottom: 5px;
+  padding: 9px 12px 14px;
   border-radius: var(--tb-radius-md);
-  border: 1px solid transparent;
   cursor: pointer;
-  transition: all 0.16s;
+  transition: background-color .16s;
 }
-
-.note-item:hover {
-  background: var(--tb-bg-2);
+.note-item:hover { background: var(--tb-bg-2); }
+.note-item.active { background: var(--tb-primary-bg); }
+.note-item-head { gap: 0; margin-right: -6px; }
+.note-item-title, .op {
+  background: transparent;
+  cursor: pointer;
+  border: none;
+  border-radius: 6px;
 }
-
-.note-item.active {
-  background: var(--tb-primary-bg);
-  border-color: var(--tb-primary-light);
-}
-
-.note-item-head {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-1);
-}
-
-.note-pin {
-  color: var(--tb-warning);
-  flex-shrink: 0;
-}
-
 .note-item-title {
   flex: 1;
   min-width: 0;
+  text-align: left;
   font-size: var(--tb-font-md);
-  font-weight: 600;
+  line-height: 1.65;
+  font-weight: 650;
   color: var(--tb-text-1);
 }
-
-.note-item-ops {
-  display: flex;
-  gap: var(--tb-space-1);
-  opacity: 0;
-  transition: opacity 0.16s;
-}
-
-.note-item:hover .note-item-ops,
-.note-item.active .note-item-ops {
-  opacity: 1;
-}
-
-.note-item-summary {
-  margin-top: var(--tb-space-1);
-  font-size: var(--tb-font-xs);
+.op {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 32px;
   color: var(--tb-text-3);
-  line-height: 1.5;
+  font-size: 17px;
+}
+.op.pinned { color: var(--tb-warning); }
+.op:hover { color: var(--tb-text-1); background: var(--tb-border-light); }
+.op.danger:hover { color: var(--tb-danger); background: var(--el-color-danger-light-9); }
+.note-item-summary {
+  margin-top: 3px;
+  font-size: var(--tb-font-sm);
+  color: var(--tb-text-2);
+  line-height: 1.6;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
 }
-
 .note-item-time {
-  margin-top: var(--tb-space-1);
+  display: block;
+  margin-top: 10px;
   font-size: var(--tb-font-xs);
   color: var(--tb-text-3);
+  font-variant-numeric: tabular-nums;
 }
-
-/* ---------- 右侧编辑器 ---------- */
-.note-editor {
-  flex: 1;
-  min-width: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
+.note-item.active .note-item-time, .note-item.active .op:not(:hover,.pinned) { color: var(--tb-text-2); }
+.note-editor { flex: 1; min-width: 0; padding: 0; container-type: inline-size; }
 .note-editor-bar {
   display: flex;
   align-items: center;
   gap: var(--tb-space-3);
-  padding: var(--tb-space-2) var(--tb-space-3);
+  padding: 16px 20px;
   border-bottom: 1px solid var(--tb-border-light);
   flex-shrink: 0;
 }
-
-.note-title-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.note-title-input :deep(.el-input__wrapper) {
-  box-shadow: none;
-  padding-left: 0;
-}
-
-.note-title-input :deep(.el-input__inner) {
-  font-size: var(--tb-font-lg);
-  font-weight: 600;
-}
-
-.note-save-state {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  white-space: nowrap;
-}
-
-.note-save-state.error {
-  color: var(--tb-danger);
-}
-
+.note-title-input { flex: 1; min-width: 0; }
+.note-title-input :deep(.el-input__wrapper) { box-shadow: none; padding: 0; border-radius: 0; }
+.note-title-input :deep(.el-input__wrapper.is-focus) { box-shadow: inset 0 -2px var(--tb-accent); }
+.note-title-input :deep(.el-input__inner) { color: var(--tb-text-1); font-size: 20px; font-weight: 650; }
 .note-mode-group {
   display: flex;
-  border: 1px solid var(--tb-border);
+  background: var(--tb-bg-2);
+  padding: 3px;
   border-radius: var(--tb-radius-md);
-  overflow: hidden;
   flex-shrink: 0;
 }
-
 .mode-btn {
-  border: none;
+  border: 0;
+  border-radius: 7px;
   background: transparent;
   color: var(--tb-text-2);
-  font-size: var(--tb-font-xs);
-  padding: var(--tb-space-1) var(--tb-space-2);
+  font-size: 14px;
+  padding: 7px 12px;
   cursor: pointer;
-  transition: all 0.16s;
+  transition: background-color .16s;
 }
-
-.mode-btn:hover {
-  background: var(--tb-bg-2);
+.mode-btn:hover { background: var(--tb-border-light); }
+.mode-btn.active { color: var(--tb-primary-dark); background: var(--tb-accent); font-weight: 600; }
+.note-status {
+  padding: 10px 18px;
+  gap: 16px;
+  color: var(--tb-text-3);
+  font-size: var(--tb-font-xs);
+  line-height: 1.5;
+  border-top: 1px solid var(--tb-border-light);
+  flex-shrink: 0;
 }
-
-.mode-btn.active {
-  background: var(--tb-primary);
-  color: #fff;
-}
+.note-save-state { display: flex; align-items: center; gap: 5px; flex: none; }
+.note-save-state .el-icon { font-size: 15px; color: var(--tb-success); }
+.note-save-state.error { color: var(--tb-danger); }
+.note-status .updated { margin-left: auto; }
 
 /* 工具栏 */
 .note-toolbar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: var(--tb-space-1);
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  white-space: nowrap;
   padding: var(--tb-space-2) var(--tb-space-3);
   border-bottom: 1px solid var(--tb-border-light);
   background: var(--tb-bg-2);
@@ -1135,8 +1229,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  min-width: 28px;
-  height: 28px;
+  flex: none;
+  min-width: 32px;
+  height: 32px;
   padding: 0 var(--tb-space-1);
   border: 1px solid transparent;
   border-radius: var(--tb-radius-sm);
@@ -1180,6 +1275,7 @@ onBeforeUnmount(() => {
 }
 
 .tb-sep {
+  flex: none;
   width: 1px;
   height: 16px;
   background: var(--tb-border);
@@ -1242,19 +1338,24 @@ onBeforeUnmount(() => {
   border: none;
   outline: none;
   resize: none;
-  padding: var(--tb-space-4);
+  padding: 20px;
   font-family: 'SF Mono', Menlo, Consolas, 'PingFang SC', monospace;
-  font-size: var(--tb-font-sm);
+  font-size: 16px;
   line-height: 1.8;
   color: var(--tb-text-1);
   background: var(--tb-bg-1);
   tab-size: 2;
 }
 
+.note-preview:empty::before {
+  content: '正文预览';
+  color: var(--tb-text-3);
+}
+.note-preview :deep(:first-child) { margin-top: 0; }
 .note-preview {
-  padding: var(--tb-space-4) var(--tb-space-5);
+  padding: 20px;
   overflow-y: auto;
-  font-size: var(--tb-font-md);
+  font-size: 16px;
   line-height: 1.78;
   color: var(--tb-text-1);
   word-break: break-word;
@@ -1303,9 +1404,13 @@ onBeforeUnmount(() => {
   margin: 0.25em 0;
 }
 
-.note-preview :deep(li > input[type='checkbox']) {
-  margin-right: 0.4em;
+.note-preview :deep(li.check-item) { list-style:none; }
+.note-preview :deep(input[data-task-offset]) {
+  width: 18px; height: 18px; vertical-align: middle; accent-color: #835604;
+  margin: 3px 6px 4px -1.5em; cursor: pointer;
 }
+.note-preview :deep(input[data-task-offset]:focus-visible) { outline:2px solid #aa670c; outline-offset:2px; }
+.note-preview :deep(li.check-item:has(> input:checked)) { color:var(--tb-text-3); }
 
 .note-preview :deep(a) {
   color: var(--tb-primary);
@@ -1336,7 +1441,7 @@ onBeforeUnmount(() => {
 .note-preview :deep(blockquote) {
   margin: 0.8em 0;
   padding: 0.2em 0 0.2em 1em;
-  border-left: 3px solid var(--tb-primary-light);
+  border-left: 3px solid var(--tb-accent);
   color: var(--tb-text-2);
 }
 
@@ -1377,151 +1482,124 @@ onBeforeUnmount(() => {
   margin: 1.4em 0;
 }
 
-.op {
-  cursor: pointer;
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-md);
-}
-
-.op:hover {
-  color: var(--tb-primary);
-}
-
-.op.danger:hover {
-  color: var(--tb-danger);
-}
-
-.note-empty {
-  height: 100%;
-}
-
-/* 初始化脚本引导 */
-.sql-tip {
-  margin: 0 0 var(--tb-space-3);
+.note-no-results, .note-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+  color: var(--tb-text-2);
   font-size: var(--tb-font-sm);
-  color: var(--tb-text-2);
-  line-height: 1.7;
+  padding: var(--tb-space-5);
 }
-
-.sql-tip-sub {
-  margin: var(--tb-space-3) 0 0;
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
+.note-no-results { margin-top: 12px; }
+.note-empty { height: 100%; background-image: var(--tb-dots); background-size: 18px 18px; overflow-y: auto; }
+.note-empty h2 { font-size: 18px; font-weight: 650; color: var(--tb-text-1); }
+.note-paper {
+  width: 66px;
+  height: 72px;
+  margin: 0 0 14px;
+  display: grid;
+  place-items: center;
+  background: var(--tb-bg-1);
+  color: var(--tb-primary);
+  border: 2px solid currentColor;
+  border-radius: 10px;
+  transform: rotate(-6deg);
+  box-shadow: 6px 6px var(--tb-accent), 6px 6px 0 2px currentColor;
 }
-
-.sql-tip code {
-  background: var(--tb-bg-2);
-  padding: 1px 4px;
-  border-radius: 4px;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
+.note-empty .el-button { margin-top: 8px; }
+.note-drawer-toggle, .note-close, .note-new-mobile { display: none; }
+@container (max-width: 550px) {
+  .note-editor-bar { flex-wrap: wrap; gap: 10px; padding: 12px; }
+  .note-title-input { flex-basis: 100%; }
+  .note-title-input :deep(.el-input__inner) { font-size: 18px; }
+  .note-editor-bar .save-btn { margin-left: 0; padding-inline: 10px; }
+  .mode-btn { padding: 8px 10px; }
+  .note-body.mode-split { flex-direction: column; }
+  .note-body.mode-split .note-preview { border-left: none; border-top: 1px solid var(--tb-border-light); }
+  .note-body.mode-split .note-textarea, .note-body.mode-split .note-preview { flex: 1 1 50%; min-height: 0; }
+  .note-status { padding: 8px 12px; gap: 10px; white-space: nowrap; }
+  .note-preview, .note-textarea { padding: 14px; }
+  .note-toolbar { padding: 5px 8px; }
 }
-
-.sql-box {
-  width: 100%;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-  font-size: var(--tb-font-xs);
-  background: var(--tb-bg-2);
-  border: 1px solid var(--tb-border);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-3);
-  color: var(--tb-text-2);
-  resize: vertical;
-  line-height: 1.6;
-}
-
-/* ---------- 移动端 ---------- */
-/* 桌面端隐藏抽屉按钮（遮罩用 v-if 控制渲染） */
-.note-drawer-toggle {
-  display: none;
-}
-
-@media (max-width: 768px) {
-  .note-content {
-    flex-direction: column;
-  }
-
-  .note-header {
-    flex-direction: column;
-  }
-
-  /* 移动端：搜索/新建保留在页头（标题下方一行），不再只藏进抽屉 */
-  .note-header-ops {
-    width: 100%;
-    gap: var(--tb-space-2);
-  }
-
-  .note-header-ops .note-search {
-    flex: 1 1 auto;
-    width: auto;
-    min-width: 0;
-  }
-
-  .note-header-ops :deep(.el-button) {
-    flex-shrink: 0;
-  }
-
-  /* 抽屉内恢复「搜索 + 新建」顶行 */
-  .note-list-top {
-    display: flex;
-  }
-
-  .note-drawer-toggle {
-    display: inline-flex;
-  }
-
-  .note-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 40;
-  }
-
+@media (max-width: 950px) {
+  .note-drawer-toggle, .note-new-mobile { display: inline-flex; }
+  .note-close { display: grid; width: 38px; height: 38px; }
+  .note-backdrop { position: fixed; inset: 0; background: rgb(31 29 20 / 38%); z-index: 40; }
   .note-list {
     position: fixed;
     left: 0;
     top: 0;
     bottom: 0;
     z-index: 50;
-    width: min(78vw, 320px);
-    max-height: none;
-    overflow-y: auto;
-    overflow-x: hidden;
-    padding: var(--tb-space-3);
-    background: var(--tb-bg-1);
-    box-shadow: var(--tb-shadow-lg, 0 8px 32px rgba(0, 0, 0, 0.18));
+    width: min(86vw, 342px);
+    border-radius: 0 var(--tb-radius-lg) var(--tb-radius-lg) 0;
+    padding: var(--tb-space-4);
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+    box-shadow: var(--tb-shadow-pop);
     transform: translateX(-105%);
-    transition: transform 0.24s ease;
+    visibility: hidden;
+    transition: transform .24s ease, visibility .24s;
   }
-
-  .note-list.open {
-    transform: translateX(0);
-  }
-
-  .note-editor {
-    min-height: 460px;
-  }
-
-  .note-editor-bar {
-    flex-wrap: wrap;
-  }
-
-  .note-body.mode-split {
-    flex-direction: column;
-  }
-
-  .note-body.mode-split .note-preview {
-    border-left: none;
-    border-top: 1px solid var(--tb-border-light);
-  }
-
-  .note-body.mode-split .note-textarea,
-  .note-body.mode-split .note-preview {
-    flex: 1 1 50%;
-    min-height: 0;
-  }
-
-  .note-toolbar {
-    gap: 2px;
-  }
+  .note-list.open { transform: translateX(0); visibility: visible; }
+  .note-item-head .op { width: 36px; height: 36px; }
+  .note-desktop { display: none; }
+}
+@media (max-width: 768px) {
+  .note-header-ops :deep(.el-button) { padding-inline: 10px; }
+  .note-textarea, .note-preview { font-size: 16px; }
+  .tb-btn { height: 38px; min-width: 38px; font-size: 15px; }
+  .note-toolbar { padding: 5px 6px; }
+}
+@media (max-height: 510px) {
+  .note-status { display: none; }
+  .note-editor-bar { padding: 5px 10px; gap: 5px; }
+  .note-empty { justify-content: flex-start; }
+  .note-paper { display: none; }
+}
+.note-editor.is-focused {
+  position: fixed;
+  inset: 0;
+  z-index: 115;
+  border: none;
+  border-radius: 0;
+  padding: env(safe-area-inset-top) max(0px, (100% - 1350px)/2) env(safe-area-inset-bottom);
+}
+.note-editor.is-focused :is(.mode-edit .note-textarea, .mode-preview .note-preview) {
+  padding-inline: max(20px, (100% - 840px)/2);
+}
+.note-tools { display:flex; margin-left:auto; }
+.note-tools .tb-btn, .note-toolbar .el-icon { font-size: 17px; }
+.note-tools [aria-pressed=true] { background:var(--tb-primary-bg); color:var(--tb-text-1); }
+.note-toolbar :deep(.el-dropdown) { flex-shrink:0; }
+.tb-task { font-size:17px; }
+.note-toolbar .tb-record { position:sticky; right:0; }
+.note-textarea, .note-preview { overscroll-behavior:contain; min-height:0; overflow:auto; }
+.note-textarea:focus-visible { box-shadow:inset 0 2px var(--tb-accent); }
+.shortcut-row { display:flex; gap:10px; align-items:center; justify-content:space-between; margin-block:9px; }
+.shortcut-row kbd { border:1px solid var(--tb-border-light); border-radius:5px; background:var(--tb-bg-2); padding:3px 6px; font-size:13px; }
+.shortcut-note { margin-top:16px; }
+@container (max-width: 655px) {
+  .note-toolbar .wide { display:none; }
+  .note-toolbar { justify-content:space-between; }
+}
+@container (max-width: 410px) {
+  .note-editor-bar { gap:6px; padding:8px; }
+  .note-toolbar .tb-sep { display:none; }
+  .note-toolbar .tb-btn { min-width:34px; }
+  .mode-btn { padding-inline:7px; }
+}
+@container (max-width: 330px) {
+  .note-tools .tb-btn { min-width:30px; }
+  .mode-btn { padding-inline:5px; }
+  .note-editor-bar .save-btn { padding-inline:6px; }
+  .note-toolbar .tb-btn { min-width:30px; }
+  .note-toolbar { gap:1px; }
+}
+@media (max-height: 540px) {
+  .find + .note-toolbar:not(:has(.recording)) { display:none; }
+  .note-editor:has(.find) .note-editor-bar { display:none; }
 }
 </style>

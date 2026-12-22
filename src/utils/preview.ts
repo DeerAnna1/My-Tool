@@ -23,30 +23,33 @@ export interface SheetPreview {
   truncated: boolean
 }
 
-const SHEET_MAX_ROWS = 500
-const SHEET_MAX_COLS = 60
+export const SHEET_MAX_ROWS = 5000
+export const SHEET_MAX_COLS = 60
 
 export async function parseSheet(blob: Blob, sheetName?: string): Promise<SheetPreview> {
   const XLSX = await import('xlsx')
   const buf = await blob.arrayBuffer()
-  const wb = XLSX.read(buf, { type: 'array', codepage: 936 })
-  const sheets = wb.SheetNames
-  const active = sheetName && sheets.includes(sheetName) ? sheetName : sheets[0]
-  const ws = wb.Sheets[active]
-  if (!ws) return { sheets, rows: [], truncated: false }
-
-  const raw = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-    header: 1,
-    raw: false,
-    defval: '',
-    blankrows: false
+  // 仅展开选中的工作表。多取一行用于识别截断，并在转换二维数组前限制行列范围。
+  const wb = XLSX.read(buf, {
+    type: 'array', codepage: 936, sheets: sheetName ?? 0,
+    sheetRows: SHEET_MAX_ROWS + 1, cellFormula: false, cellHTML: false
   })
-
-  const truncated = raw.length > SHEET_MAX_ROWS || raw.some((r) => r.length > SHEET_MAX_COLS)
-  const rows = raw
-    .slice(0, SHEET_MAX_ROWS)
-    .map((r) => (r as unknown[]).slice(0, SHEET_MAX_COLS).map((c) => (c === null || c === undefined ? '' : String(c))))
-
+  const sheets = wb.SheetNames
+  const ws = wb.Sheets[sheetName ?? sheets[0]]
+  if (!ws?.['!ref']) return { sheets, rows: [], truncated: Boolean(ws?.['!fullref']) }
+  const bounds = XLSX.utils.decode_range(ws['!ref'])
+  const full = XLSX.utils.decode_range(ws['!fullref'] || ws['!ref'])
+  const truncated = full.e.r >= SHEET_MAX_ROWS || full.e.c - full.s.c >= SHEET_MAX_COLS
+  const end = Math.min(bounds.e.r, SHEET_MAX_ROWS - 1)
+  const lastCol = Math.min(bounds.e.c, bounds.s.c + SHEET_MAX_COLS - 1)
+  const rows: string[][] = []
+  for (let r = bounds.s.r; r <= end; r += 200) {
+    const range = { s: { r, c: bounds.s.c }, e: { r: Math.min(r + 199, end), c: lastCol } }
+    const block = XLSX.utils.sheet_to_json<string[]>(ws, {
+      range, header: 1, raw: false, defval: '', blankrows: false
+    })
+    rows.push(...block)
+  }
   return { sheets, rows, truncated }
 }
 
@@ -60,7 +63,7 @@ export async function readText(blob: Blob): Promise<string> {
  * 轻量 CSV 解析（支持引号包裹、转义双引号、逗号/分号/制表符分隔）
  * 纯文本格式无需加载体积较大的表格解析库
  */
-export function csvToSheet(text: string, maxRows = 500, maxCols = 60): SheetPreview {
+export function csvToSheet(text: string, maxRows = SHEET_MAX_ROWS, maxCols = SHEET_MAX_COLS): SheetPreview {
   const src = text.replace(/^\uFEFF/, '')
   const firstLine = src.split(/\r?\n/, 1)[0] ?? ''
   const counts: Record<string, number> = {
@@ -74,6 +77,12 @@ export function csvToSheet(text: string, maxRows = 500, maxCols = 60): SheetPrev
   let row: string[] = []
   let cell = ''
   let inQuotes = false
+  let wide = false
+  function pushCell() {
+    if (row.length < maxCols) row.push(cell)
+    else wide = true
+    cell = ''
+  }
 
   for (let i = 0; i < src.length; i++) {
     const ch = src[i]
@@ -93,10 +102,9 @@ export function csvToSheet(text: string, maxRows = 500, maxCols = 60): SheetPrev
     if (ch === '"') {
       inQuotes = true
     } else if (ch === delim) {
-      row.push(cell)
-      cell = ''
+      pushCell()
     } else if (ch === '\n') {
-      row.push(cell)
+      pushCell()
       rows.push(row)
       row = []
       cell = ''
@@ -106,14 +114,14 @@ export function csvToSheet(text: string, maxRows = 500, maxCols = 60): SheetPrev
     }
   }
   if (cell !== '' || row.length > 0) {
-    row.push(cell)
+    pushCell()
     rows.push(row)
   }
 
-  const truncated = rows.length > maxRows || rows.some((r) => r.length > maxCols)
+  const truncated = rows.length > maxRows || wide
   return {
     sheets: ['CSV'],
-    rows: rows.slice(0, maxRows).map((r) => r.slice(0, maxCols)),
+    rows: rows.slice(0, maxRows),
     truncated
   }
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { TopRight, CopyDocument, Link, MoreFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { VueDraggable } from 'vue-draggable-plus'
 import { getRepository } from '@/data/repository'
@@ -24,6 +25,14 @@ const dialog = reactive({
 })
 
 const activeItem = computed(() => items.value.find((x) => x.id === activeId.value) ?? null)
+
+function displayHost(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return url
+  }
+}
 
 function normalizeUrl(input: string): string {
   let u = input.trim()
@@ -259,7 +268,7 @@ async function copyActiveLink(): Promise<void> {
       document.execCommand('copy')
       document.body.removeChild(ta)
     }
-    ElMessage.success('链接已复制，请用系统浏览器打开')
+    ElMessage.success(isWeChatWebView ? '链接已复制，请用系统浏览器打开' : '网址已复制')
   } catch {
     ElMessage.error('复制失败，请长按上方地址手动复制')
   }
@@ -267,123 +276,138 @@ async function copyActiveLink(): Promise<void> {
 </script>
 
 <template>
-  <div class="kb-tool tb-tool-layout">
-    <div class="kb-header">
-      <div>
-        <div class="tb-page-title">📚 {{ tool.name }}</div>
+  <div class="kb-tool tb-tool-layout" @keydown.esc="drawerOpen = false">
+    <div class="panel-header">
+      <h1 class="tb-page-title">{{ tool.name }}</h1>
+      <div class="panel-actions">
+        <el-button v-if="items.length" class="drawer-only" :icon="resolveIcon('Expand')" :aria-expanded="drawerOpen" aria-controls="kb-list" @click="drawerOpen = true">
+          列表
+        </el-button>
+        <el-button type="primary" :icon="resolveIcon('Plus')" @click="openAdd">添加网址</el-button>
       </div>
-      <el-button class="kb-drawer-toggle" :icon="resolveIcon('Expand')" @click="drawerOpen = true">
-        列表
-      </el-button>
-      <el-button type="primary" :icon="resolveIcon('Plus')" @click="openAdd">新增知识库</el-button>
     </div>
 
-    <div class="kb-content">
-      <!-- 移动端抽屉遮罩 -->
-      <div v-if="drawerOpen" class="kb-backdrop" @click="drawerOpen = false" />
-      <!-- 左侧列表 -->
-      <div class="kb-list" :class="{ collapsed, open: drawerOpen }" v-loading="loading">
-        <div v-if="!collapsed" class="kb-list-top">
-          <button class="kb-collapse-btn" @click="toggleCollapse">
-            <el-icon :size="14"><component :is="resolveIcon('Fold')" /></el-icon>
-            <span>收起列表</span>
+    <div class="panel-content">
+      <div v-if="drawerOpen" class="drawer-backdrop drawer-only" @click="drawerOpen = false" />
+      <section v-if="items.length || loading || drawerOpen" id="kb-list" class="list-panel" aria-label="网址列表" :class="{ collapsed, open: drawerOpen }" v-loading="loading">
+        <div class="list-heading">
+          <h2>全部网址</h2>
+          <span class="list-count">{{ items.length }}</span>
+          <button type="button" class="op desktop-only" :title="collapsed ? '展开列表' : '收起列表'" :aria-expanded="!collapsed" @click="toggleCollapse">
+            <el-icon><component :is="resolveIcon(collapsed ? 'Expand' : 'Fold')" /></el-icon>
           </button>
-          <span v-if="items.length > 1" class="kb-drag-hint">
-            <el-icon :size="12"><component :is="resolveIcon('Rank')" /></el-icon>
-            <span>长按拖动排序</span>
-          </span>
+          <button type="button" class="op drawer-only" aria-label="关闭网址列表" @click="drawerOpen = false">
+            <el-icon><component :is="resolveIcon('Close')" /></el-icon>
+          </button>
         </div>
-        <button v-if="collapsed" class="kb-collapse-btn" @click="toggleCollapse">
-          <el-icon :size="14"><component :is="resolveIcon('Expand')" /></el-icon>
-        </button>
         <VueDraggable
           v-model="dragList"
-          class="kb-list-inner"
+          class="entry-scroll"
           v-bind="dragSortOptions"
-          handle=".kb-item"
+          handle=".entry-main"
           @start="dragHaptic"
           @end="onDragEnd"
         >
           <div
             v-for="item in items"
             :key="item.id"
-            class="kb-item"
-            :class="{ active: item.id === activeId, mini: collapsed }"
-            :title="collapsed ? item.name : undefined"
-            @click="select(item)"
+            class="kb-item entry-item"
+            :class="{ active: item.id === activeId }"
           >
-            <div class="kb-item-icon">
-              <img
-                v-if="showFavicon(item)"
-                :key="faviconUrl(item)"
-                :src="faviconUrl(item)"
-                alt=""
-                loading="lazy"
-                referrerpolicy="no-referrer"
-                @load="onFaviconLoad($event, item)"
-                @error="onFaviconError(item)"
-              />
-              <span v-else class="kb-fallback">{{ firstChar(item.name) }}</span>
-            </div>
-            <template v-if="!collapsed">
-              <div class="kb-item-info">
-                <div class="kb-item-name tb-ellipsis">{{ item.name }}</div>
-                <div class="kb-item-url tb-ellipsis">{{ item.url }}</div>
-              </div>
-              <div class="kb-item-actions" @click.stop>
-                <el-icon class="op" title="编辑" @click="openEdit(item)"><component :is="resolveIcon('Edit')" /></el-icon>
-                <el-icon class="op danger" title="删除" @click="removeItem(item)"><component :is="resolveIcon('Delete')" /></el-icon>
-              </div>
-            </template>
+            <button type="button" class="entry-main" :title="item.name" :aria-label="item.name" :aria-pressed="item.id === activeId" @click="select(item)">
+              <span class="entry-icon">
+                <img
+                  v-if="showFavicon(item)"
+                  :key="faviconUrl(item)"
+                  :src="faviconUrl(item)"
+                  alt=""
+                  draggable="false"
+                  loading="lazy"
+                  referrerpolicy="no-referrer"
+                  @load="onFaviconLoad($event, item)"
+                  @error="onFaviconError(item)"
+                />
+                <span v-else class="kb-fallback">{{ firstChar(item.name) }}</span>
+              </span>
+              <span class="entry-info">
+                <span class="entry-name tb-ellipsis">{{ item.name }}</span>
+                <span class="entry-meta tb-ellipsis" :title="item.url">{{ displayHost(item.url) }}</span>
+              </span>
+            </button>
+            <el-dropdown trigger="click" placement="bottom-end">
+              <button type="button" class="op" :aria-label="'管理网址 ' + item.name" title="管理网址">
+                <el-icon><MoreFilled /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item :icon="resolveIcon('Edit')" @click="openEdit(item)">编辑网址</el-dropdown-item>
+                  <el-dropdown-item :icon="resolveIcon('Delete')" class="danger" @click="removeItem(item)">删除网址</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
         </VueDraggable>
-        <el-empty v-if="!loading && items.length === 0" description="还没有知识库，点击右上角新增" :image-size="80" />
-      </div>
-
-      <!-- 右侧浏览器 -->
-      <div class="kb-viewer">
+        <div v-if="drawerOpen && !items.length && !loading" class="list-message">
+          <el-button :icon="resolveIcon('Plus')" @click="drawerOpen = false; openAdd()">添加网址</el-button>
+        </div>
+        <div v-if="items.length > 1" class="list-footer">
+          <el-icon><component :is="resolveIcon('Rank')" /></el-icon>
+          长按网址可拖动排序
+        </div>
+      </section>
+      <section class="viewer-panel" aria-label="网页预览">
         <template v-if="activeItem">
-          <div class="kb-address-bar">
-            <span class="kb-name-tag tb-ellipsis">{{ activeItem.name }}</span>
-            <span class="kb-url tb-ellipsis">{{ activeItem.url }}</span>
-            <span class="kb-bar-actions">
-              <el-tooltip content="刷新">
-                <el-icon class="op" @click="refreshIframe"><component :is="resolveIcon('Refresh')" /></el-icon>
-              </el-tooltip>
-              <el-tooltip content="新窗口打开（站点禁止内嵌时使用）">
-                <el-icon class="op" @click="openExternal"><component :is="resolveIcon('FullScreen')" /></el-icon>
-              </el-tooltip>
-            </span>
+          <div class="preview-heading">
+            <div class="entry-info">
+              <span class="preview-name tb-ellipsis" :title="activeItem.name">{{ activeItem.name }}</span>
+              <span class="preview-meta tb-ellipsis" :title="activeItem.url">{{ activeItem.url }}</span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="op" title="刷新网页" aria-label="刷新网页" @click="refreshIframe">
+                <el-icon><component :is="resolveIcon('Refresh')" /></el-icon>
+              </button>
+              <button type="button" class="op" title="复制网址" aria-label="复制网址" @click="copyActiveLink">
+                <el-icon><CopyDocument /></el-icon>
+              </button>
+              <button type="button" class="op external" title="在新窗口打开" aria-label="在新窗口打开" @click="openExternal">
+                <el-icon><TopRight /></el-icon><span>新窗口打开</span>
+              </button>
+            </div>
           </div>
           <div class="kb-frame-wrap">
             <iframe
               :key="iframeKey"
               :src="activeItem.url"
+              :title="activeItem.name"
               class="kb-frame"
               :sandbox="isWeChatWebView ? undefined : 'allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals'"
               :loading="isWeChatWebView ? undefined : 'lazy'"
               referrerpolicy="no-referrer-when-downgrade"
             />
-            <div v-if="!isWeChatWebView" class="kb-frame-tip">
-              ⚠️ 页面空白？该网站可能设置了禁止内嵌（X-Frame-Options），请点右上角「新窗口打开」
-            </div>
-            <button v-else class="kb-frame-tip kb-frame-tip-act" @click="copyActiveLink">
-              内嵌浏览不稳定？点此复制链接，用系统浏览器打开
+            <button v-if="isWeChatWebView" class="kb-frame-tip" @click="copyActiveLink">
+              无法预览？复制网址到浏览器打开
+            </button>
+            <button v-else class="kb-frame-tip" @click="openExternal">
+              无法预览？在新窗口打开
             </button>
           </div>
         </template>
-        <el-empty v-else description="从左侧选择一个知识库开始浏览" class="kb-empty" />
-      </div>
+        <div v-else-if="!loading" class="empty-view">
+          <div class="empty-symbol"><el-icon :size="38"><Link /></el-icon></div>
+          <strong>收藏常用网址</strong>
+          <p>添加后即可在这里浏览网页。</p>
+          <el-button type="primary" :icon="resolveIcon('Plus')" @click="openAdd">添加网址</el-button>
+        </div>
+      </section>
     </div>
 
-    <!-- 新增/编辑对话框 -->
-    <el-dialog v-model="dialog.visible" :title="dialog.editingId ? '编辑知识库' : '新增知识库'" width="440px">
-      <el-form label-position="top">
+    <el-dialog v-model="dialog.visible" :title="dialog.editingId ? '编辑网址' : '添加网址'" width="min(440px, 92vw)">
+      <el-form label-position="top" @submit.prevent="saveItem">
         <el-form-item label="名称" required>
-          <el-input v-model="dialog.name" placeholder="例如：产品文档" maxlength="30" show-word-limit />
+          <el-input v-model="dialog.name" placeholder="网站名称" maxlength="30" show-word-limit />
         </el-form-item>
-        <el-form-item label="网址 URL" required>
-          <el-input v-model="dialog.url" placeholder="例如：docs.example.com（自动补全 https://）" />
+        <el-form-item label="网址" required>
+          <el-input v-model="dialog.url" placeholder="docs.example.com" inputmode="url" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -394,385 +418,73 @@ async function copyActiveLink(): Promise<void> {
   </div>
 </template>
 
+<style scoped src="@/styles/itemPanels.css"></style>
 <style scoped>
-.kb-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
-}
-
-.kb-content {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  gap: var(--tb-space-4);
-}
-
-/* 左侧列表 */
-.kb-list {
-  width: 280px;
-  flex-shrink: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  padding: var(--tb-space-3);
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-2);
-}
-
-/* 列表顶行：收起按钮 + 拖动提示同一行（替代原来的两行，给条目腾空间） */
-.kb-list-top {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-2);
-}
-
-.kb-list-top .kb-collapse-btn {
-  flex: 1;
-}
-
-.kb-collapse-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--tb-space-1);
-  border: 1px dashed var(--tb-border);
-  background: transparent;
-  color: var(--tb-text-3);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-1) 0;
-  font-size: var(--tb-font-xs);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: all 0.16s;
-}
-
-.kb-collapse-btn:hover {
-  color: var(--tb-primary);
-  border-color: var(--tb-primary-light);
-  background: var(--tb-primary-bg);
-}
-
-.kb-list.collapsed {
-  width: 64px;
-  padding: var(--tb-space-2);
-  align-items: stretch;
-}
-
-/* 拖拽容器：桌面纵向、移动端横向 */
-.kb-list-inner {
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-2);
-}
-
-.kb-drag-hint {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--tb-space-1);
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  user-select: none;
-}
-
-.kb-item.sortable-ghost {
-  opacity: 0.4;
-  background: var(--tb-primary-bg);
-}
-
-.kb-item.mini {
-  justify-content: center;
-  width: 100%;
-  padding: var(--tb-space-2) 0;
-}
-
-.kb-fallback {
-  font-weight: 600;
-  color: var(--tb-primary);
-  font-size: var(--tb-font-md);
-  line-height: 1;
-}
-
-.kb-item {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-3);
-  padding: var(--tb-space-3);
-  border-radius: var(--tb-radius-md);
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition: all 0.16s;
+.entry-main {
   user-select: none;
   -webkit-user-drag: none;
   touch-action: pan-y;
 }
 
-.kb-item:hover {
-  background: var(--tb-bg-2);
-}
-
-.kb-item.active {
-  background: var(--tb-primary-bg);
-  border-color: var(--tb-primary-light);
-}
-
-.kb-item-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--tb-radius-md);
-  background: var(--tb-bg-2);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: var(--tb-font-md);
-  flex-shrink: 0;
-  overflow: hidden;
-}
-
-.kb-item-icon img {
-  width: 20px;
-  height: 20px;
+.entry-icon img {
+  width: 21px;
+  height: 21px;
   object-fit: contain;
-  border-radius: 3px;
+  border-radius: 4px;
 }
 
-.kb-item-info {
-  flex: 1;
-  min-width: 0;
+.kb-fallback {
+  font-size: 16px;
+  font-weight: 650;
 }
 
-.kb-item-name {
-  font-size: var(--tb-font-md);
-  font-weight: 500;
-  color: var(--tb-text-1);
-}
-
-.kb-item-url {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  margin-top: 2px;
-}
-
-.kb-item-actions {
-  display: flex;
-  gap: var(--tb-space-2);
-  opacity: 0;
-  transition: opacity 0.16s;
-}
-
-.kb-item:hover .kb-item-actions,
-.kb-item.active .kb-item-actions {
-  opacity: 1;
-}
-
-.op {
-  cursor: pointer;
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-lg);
-}
-
-.op:hover {
+.external {
+  background: var(--tb-primary-bg);
+  padding: 0 12px;
+  gap: 5px;
+  margin-left: 4px;
   color: var(--tb-primary);
 }
 
-.op.danger:hover {
-  color: var(--tb-danger);
-}
-
-/* 右侧浏览区 */
-.kb-viewer {
-  flex: 1;
-  min-width: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.kb-address-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-3);
-  padding: var(--tb-space-2) var(--tb-space-4);
-  border-bottom: 1px solid var(--tb-border-light);
-  background: var(--tb-bg-1);
-  flex-shrink: 0;
-}
-
-.kb-name-tag {
-  font-weight: 600;
-  font-size: var(--tb-font-md);
-  flex-shrink: 0;
-  max-width: 160px;
-}
-
-.kb-url {
-  flex: 1;
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  background: var(--tb-bg-2);
-  border-radius: 999px;
-  padding: var(--tb-space-1) var(--tb-space-3);
-}
-
-.kb-bar-actions {
-  display: flex;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
+.external span {
+  font-size: 14px;
+  font-weight: 550;
 }
 
 .kb-frame-wrap {
   flex: 1;
-  position: relative;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .kb-frame {
+  flex: 1;
   width: 100%;
-  height: 100%;
+  min-height: 0;
   border: none;
-  display: block;
-  background: #fff;
+  background: var(--tb-bg-1);
 }
 
 .kb-frame-tip {
-  position: absolute;
-  bottom: var(--tb-space-3);
-  left: 50%;
-  transform: translateX(-50%);
-  background: rgba(31, 35, 41, 0.72);
-  color: #fff;
-  font-size: var(--tb-font-xs);
-  padding: var(--tb-space-1) var(--tb-space-3);
-  border-radius: 999px;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.3s;
-  white-space: nowrap;
-  max-width: 92%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* 微信环境下的可点击提示（替代 hover 提示，pointer-events 可用） */
-.kb-frame-tip-act {
-  opacity: 1;
+  padding: 8px;
   border: none;
+  border-top: 1px solid var(--tb-border-light);
+  font: inherit;
+  font-size: 13px;
+  color: var(--tb-text-2);
+  background: var(--tb-bg-1);
   cursor: pointer;
-  font-family: inherit;
 }
 
-.kb-frame-wrap:hover .kb-frame-tip {
-  opacity: 1;
+.kb-frame-tip:hover {
+  text-decoration: underline;
 }
 
-.kb-empty {
-  height: 100%;
-}
-
-/* 桌面端隐藏抽屉按钮（遮罩用 v-if 控制渲染，无需隐藏） */
-.kb-drawer-toggle {
-  display: none;
-}
-
-/* 移动端：二级侧边栏改为左侧抽屉（拉出/缩回），条目纵向排列可长按拖动排序 */
-@media (max-width: 768px) {
-  .kb-content {
-    flex-direction: column;
+@media (max-width: 1150px) {
+  .external {
+    padding: 0;
   }
-
-  /* 移动端抽屉内隐藏「收起 + 提示」顶行 */
-  .kb-list-top,
-  .kb-collapse-btn,
-  .kb-drag-hint {
-    display: none;
-  }
-
-  .kb-drawer-toggle {
-    display: inline-flex;
-  }
-
-  .kb-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 40;
-  }
-
-  .kb-list,
-  .kb-list.collapsed {
-    position: fixed;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    z-index: 50;
-    width: min(78vw, 320px);
-    flex-direction: column;
-    align-items: stretch;
-    overflow-y: auto;
-    overflow-x: hidden;
-    padding: var(--tb-space-3);
-    background: var(--tb-bg-1);
-    box-shadow: var(--tb-shadow-lg, 0 8px 32px rgba(0, 0, 0, 0.18));
-    transform: translateX(-105%);
-    transition: transform 0.24s ease;
-  }
-
-  .kb-list.open,
-  .kb-list.collapsed.open {
-    transform: translateX(0);
-  }
-
-  .kb-collapse-btn {
-    display: none;
-  }
-
-  .kb-drag-hint {
-    display: none;
-  }
-
-  .kb-list-inner {
-    flex-direction: column;
-    gap: var(--tb-space-1);
-  }
-
-  .kb-item.mini {
-    width: auto;
-    padding: var(--tb-space-3);
-    flex-direction: row;
-    text-align: left;
-  }
-
-  .kb-item {
-    flex-shrink: 0;
-    flex-direction: row;
-    gap: var(--tb-space-3);
-    width: auto;
-    text-align: left;
-  }
-
-  .kb-item-actions {
-    opacity: 1;
-    gap: var(--tb-space-3);
-  }
-
-  .kb-item-url {
-    display: none;
-  }
-
-  .kb-item-name {
-    max-width: none;
-  }
-
-  .kb-viewer {
-    min-height: 480px;
-  }
+  .external span { display: none; }
 }
 </style>

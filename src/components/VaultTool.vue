@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { TopRight, FolderOpened, MoreFilled, ArrowLeft, ArrowRight, FullScreen, Close } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getRepository } from '@/data/repository'
 import type { Tool, VaultFile } from '@/data/types'
-import { SCHEMA_SQL } from '@/data/schema'
 import { resolveIcon } from '@/utils/iconMap'
 import {
   classify,
@@ -15,12 +15,16 @@ import {
   openBlobInNewTab,
   sanitizeFileName,
   validateVaultFile,
-  VAULT_QUOTA_BYTES,
+  MAX_VAULT_FILE_SIZE,
   type PreviewKind
 } from '@/utils/vault'
-import { csvToSheet, isBinarySheet, parseSheet, readText, renderMarkdown, withLineNumbers, type SheetPreview } from '@/utils/preview'
+import { csvToSheet, isBinarySheet, parseSheet, readText, renderMarkdown, type SheetPreview } from '@/utils/preview'
 import PdfPreview from '@/components/PdfPreview.vue'
 import DocxPreview from '@/components/DocxPreview.vue'
+import { readerHead } from '@/utils/vaultReader'
+import VaultSheetPreview from './VaultSheetPreview.vue'
+import VaultZoom from './VaultZoom.vue'
+import VaultTextPreview from './VaultTextPreview.vue'
 
 const props = defineProps<{ tool: Tool }>()
 
@@ -28,6 +32,11 @@ const props = defineProps<{ tool: Tool }>()
 const files = ref<VaultFile[]>([])
 const loading = ref(false)
 const keyword = ref('')
+const sortOptions = [
+  { label: '最新上传', value: 'time' },
+  { label: '按名称', value: 'name' },
+  { label: '按大小', value: 'size' }
+] as const
 const sortBy = ref<'time' | 'name' | 'size'>('time')
 const activeId = ref('')
 
@@ -38,10 +47,6 @@ const collapsed = ref(localStorage.getItem(COLLAPSE_KEY) === '1')
 const drawerOpen = ref(false)
 
 const totalSize = computed(() => files.value.reduce((sum, f) => sum + (f.size || 0), 0))
-const usagePercent = computed(() =>
-  Math.min(100, Math.round((totalSize.value / VAULT_QUOTA_BYTES) * 100))
-)
-
 const fileInput = ref<HTMLInputElement | null>(null)
 const uploading = ref(false)
 const uploadTotal = ref(0)
@@ -53,9 +58,6 @@ const uploadPercent = computed(() =>
 const uploadFailures = ref<string[]>([])
 const dragOver = ref(false)
 let dragDepth = 0
-
-const sqlDialog = ref(false)
-const sqlText = ref(SCHEMA_SQL)
 
 /* ---------------- 上传 ---------------- */
 function pickFiles(): void {
@@ -110,14 +112,12 @@ async function handleFiles(list: FileList | File[]): Promise<void> {
         continue
       }
       try {
-        // 串行上传：Supabase 免费版对并发连接与请求速率有限制，
-        // 并行上传大批文件更容易触发 429 / 超时，串行反而更稳且进度更真实
+        // 按顺序上传，便于跟踪每个文件的进度与失败原因。
         await repo.uploadVaultFile(file)
         succeeded.push(file.name)
       } catch (e) {
         const msg = e instanceof Error ? e.message : '上传失败'
         failures.push(`${file.name}：${msg}`)
-        if (needsSchema(msg)) sqlDialog.value = true
       }
       uploadDone.value++
     }
@@ -143,21 +143,14 @@ async function load(): Promise<void> {
     const repo = await getRepository()
     files.value = await repo.getVaultFiles()
     if (activeId.value && !files.value.some((f) => f.id === activeId.value)) {
-      activeId.value = ''
-      resetPreview()
+      clearActiveFile()
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : '加载宝库失败'
     ElMessage.error(msg)
-    if (needsSchema(msg)) sqlDialog.value = true
   } finally {
     loading.value = false
   }
-}
-
-/** 表或存储桶未初始化时，直接把初始化脚本弹给用户 */
-function needsSchema(msg: string): boolean {
-  return msg.includes('数据表尚未初始化') || msg.includes('存储桶')
 }
 
 onMounted(load)
@@ -188,12 +181,48 @@ const previewError = ref('')
 const previewUrl = ref('')
 const previewHtml = ref('')
 const previewText = ref('')
-const previewSheet = ref<SheetPreview | null>(null)
+const previewSheet = shallowRef<SheetPreview | null>(null)
 const currentSheet = ref('')
 /** PDF / Word 交给画布或 DOM 渲染组件，直接保存原始 Blob */
 const previewBlob = ref<Blob | null>(null)
 
+const reader = ref<HTMLElement>()
+const focusMode = ref(false)
+const imageZoom = ref(1)
+const activeIndex = computed(() => filteredFiles.value.findIndex(f => f.id === activeId.value))
+const previous = computed(() => activeIndex.value > 0 ? filteredFiles.value[activeIndex.value - 1] : null)
+const next = computed(() => activeIndex.value >= 0 ? filteredFiles.value[activeIndex.value + 1] : null)
+const listArea = ref<HTMLDivElement>()
+let requestId = 0
 let currentObjectUrl = ''
+
+function exitOrCloseList() {
+  if (drawerOpen.value) drawerOpen.value = false
+  else focusMode.value = false
+}
+
+// 专注阅读时让 Tab 键在阅读面板内循环，退出时原按钮保持焦点。
+function keepFocus(event: KeyboardEvent) {
+  if (!focusMode.value || !reader.value) return
+  const items = reader.value.querySelectorAll<HTMLElement>(
+    'button:not(:disabled), input:not(:disabled), [tabindex="0"], iframe, video[controls], audio[controls]'
+  )
+  const first = items[0], last = items[items.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last?.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first?.focus()
+  }
+}
+
+function clearActiveFile() {
+  activeId.value = ''
+  activeFile.value = null
+  focusMode.value = false
+  resetPreview()
+}
 
 function releaseObjectUrl(): void {
   if (currentObjectUrl) {
@@ -203,6 +232,9 @@ function releaseObjectUrl(): void {
 }
 
 function resetPreview(): void {
+  requestId++
+  previewLoading.value = false
+  imageZoom.value = 1
   releaseObjectUrl()
   previewUrl.value = ''
   previewHtml.value = ''
@@ -213,7 +245,7 @@ function resetPreview(): void {
   previewError.value = ''
 }
 
-onBeforeUnmount(releaseObjectUrl)
+onBeforeUnmount(resetPreview)
 
 function makeObjectUrl(blob: Blob): string {
   releaseObjectUrl()
@@ -221,45 +253,57 @@ function makeObjectUrl(blob: Blob): string {
   return currentObjectUrl
 }
 
-const previewLines = computed(() => withLineNumbers(previewText.value))
-
 function markdownDoc(body: string): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><base target="_blank">
+  return `${readerHead}<base target="_blank">
 <style>
-  body { margin:0; padding:24px 28px; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
-         font-size:14px; line-height:1.75; color:#1f2329; background:#fff; }
+  body { margin:0 auto; max-width:76ch; overflow-wrap:anywhere; padding:clamp(14px,4vw,36px); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+         font-size:16px; line-height:1.75; color:#2b2924; background:#fff; }
   h1,h2,h3,h4 { line-height:1.35; margin:1.4em 0 .6em; font-weight:600; }
-  h1 { font-size:24px; border-bottom:1px solid #ebeef5; padding-bottom:.3em; }
-  h2 { font-size:20px; border-bottom:1px solid #f2f4f7; padding-bottom:.25em; }
+  body > :first-child { margin-top:0; }
+  h1 { font-size:24px; border-bottom:1px solid #e9e6de; padding-bottom:.3em; }
+  h2 { font-size:20px; border-bottom:1px solid #eeece6; padding-bottom:.25em; }
   h3 { font-size:17px; } h4 { font-size:15px; }
   p,ul,ol,blockquote,table { margin:.7em 0; }
-  a { color:#185fa5; }
-  code { background:#f5f7fa; padding:.15em .4em; border-radius:4px; font-size:.92em;
+  a { color:#755510; }
+  code { background:#f7f6f1; padding:.15em .4em; border-radius:4px; font-size:.92em;
          font-family:"SF Mono",Menlo,Consolas,monospace; }
-  pre { background:#f5f7fa; padding:14px 16px; border-radius:8px; overflow:auto; }
+  pre { background:#f7f6f1; padding:14px 16px; border-radius:8px; overflow:auto; }
   pre code { background:none; padding:0; }
-  blockquote { border-left:3px solid #d9e3ef; margin-left:0; padding:.2em 0 .2em 1em; color:#4e5769; }
+  blockquote { border-left:3px solid #f2bf40; margin-left:0; padding:.2em 0 .2em 1em; color:#5c5851; }
   table { border-collapse:collapse; width:100%; }
-  th,td { border:1px solid #e4e7ed; padding:6px 10px; text-align:left; }
-  th { background:#f5f7fa; font-weight:600; }
+  th,td { border:1px solid #e7e4dc; padding:6px 10px; text-align:left; }
+  th { background:#f7f6f1; font-weight:600; }
   img { max-width:100%; }
-  hr { border:none; border-top:1px solid #ebeef5; margin:1.4em 0; }
+  hr { border:none; border-top:1px solid #e9e6de; margin:1.4em 0; }
 </style></head><body>${body}</body></html>`
 }
 
-async function openFile(file: VaultFile): Promise<void> {
+async function openFile(file: VaultFile, force = false): Promise<void> {
+  const fromDrawer = drawerOpen.value
+  drawerOpen.value = false
+  // 再点同一份文件时保留页码和滚动位置。
+  if (!force && activeId.value === file.id && !previewError.value) {
+    if (fromDrawer) reader.value?.focus({ preventScroll: true })
+    return
+  }
   activeId.value = file.id
   activeFile.value = file
   activeKind.value = classify(file.name, file.mime)
-  // 移动端抽屉：选中后自动收回
-  drawerOpen.value = false
   resetPreview()
+  const id = requestId
+  const kind = activeKind.value
   previewLoading.value = true
+  nextTick(() => {
+    if (id !== requestId) return
+    if (fromDrawer) reader.value?.focus({ preventScroll: true })
+    else if (!focusMode.value) listArea.value?.querySelector('.entry-item.active')?.scrollIntoView({ block: 'nearest' })
+  })
 
   try {
     const repo = await getRepository()
+    if (id !== requestId) return
     const blob = await repo.readVaultFile(file)
-    const kind = activeKind.value
+    if (id !== requestId) return
 
     if (kind === 'image') {
       previewUrl.value = makeObjectUrl(new Blob([blob], { type: file.mime || 'image/*' }))
@@ -268,38 +312,45 @@ async function openFile(file: VaultFile): Promise<void> {
     } else if (kind === 'word') {
       previewBlob.value = new Blob([blob], { type: file.mime || blob.type })
     } else if (kind === 'html') {
-      previewUrl.value = makeObjectUrl(new Blob([blob], { type: 'text/html' }))
+      const html = await readText(blob)
+      if (id === requestId) previewHtml.value = readerHead + html
     } else if (kind === 'audio') {
       previewUrl.value = makeObjectUrl(new Blob([blob], { type: file.mime || 'audio/mpeg' }))
     } else if (kind === 'video') {
       previewUrl.value = makeObjectUrl(new Blob([blob], { type: file.mime || 'video/mp4' }))
     } else if (kind === 'markdown') {
-      previewHtml.value = markdownDoc(await renderMarkdown(await readText(blob)))
+      const body = await renderMarkdown(await readText(blob))
+      if (id === requestId) previewHtml.value = markdownDoc(body)
     } else if (kind === 'text' || kind === 'code') {
-      previewText.value = await readText(blob)
+      const text = await readText(blob)
+      if (id === requestId) previewText.value = text
     } else if (kind === 'sheet') {
-      previewSheet.value = isBinarySheet(file.name) ? await parseSheet(blob) : csvToSheet(await readText(blob))
-      currentSheet.value = previewSheet.value.sheets[0] ?? ''
+      const sheet = isBinarySheet(file.name) ? await parseSheet(blob) : csvToSheet(await readText(blob))
+      if (id !== requestId) return
+      previewBlob.value = blob
+      previewSheet.value = sheet
+      currentSheet.value = sheet.sheets[0] ?? ''
     }
   } catch (e) {
-    previewError.value = e instanceof Error ? e.message : '文件读取失败'
+    if (id === requestId) previewError.value = e instanceof Error ? e.message : '文件读取失败'
   } finally {
-    previewLoading.value = false
+    if (id === requestId) previewLoading.value = false
   }
 }
 
 async function switchSheet(name: string): Promise<void> {
-  if (!activeFile.value) return
+  if (!previewBlob.value || name === currentSheet.value || previewLoading.value) return
+  const id = ++requestId
   previewLoading.value = true
   try {
-    const repo = await getRepository()
-    const blob = await repo.readVaultFile(activeFile.value)
-    previewSheet.value = await parseSheet(blob, name)
+    const sheet = await parseSheet(previewBlob.value, name)
+    if (id !== requestId) return
+    previewSheet.value = sheet
     currentSheet.value = name
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '切换工作表失败')
+    if (id === requestId) ElMessage.error(e instanceof Error ? e.message : '切换工作表失败')
   } finally {
-    previewLoading.value = false
+    if (id === requestId) previewLoading.value = false
   }
 }
 
@@ -307,7 +358,7 @@ async function switchSheet(name: string): Promise<void> {
 async function withBlob(file: VaultFile, fn: (blob: Blob) => void, action: string): Promise<void> {
   try {
     const repo = await getRepository()
-    const blob = await repo.readVaultFile(file)
+    const blob = activeFile.value?.id === file.id && previewBlob.value ? previewBlob.value : await repo.readVaultFile(file)
     fn(blob)
   } catch (e) {
     ElMessage.error(`${action}失败：${e instanceof Error ? e.message : '未知错误'}`)
@@ -319,7 +370,23 @@ function download(file: VaultFile): void {
 }
 
 function openExternal(file: VaultFile): void {
-  void withBlob(file, (blob) => openBlobInNewTab(new Blob([blob], { type: file.mime || blob.type })), '打开')
+  void withBlob(file, (blob) => {
+    const mime = (file.mime || blob.type).split(';')[0].trim().toLowerCase()
+    const content = blob.slice(0, blob.size, mime || 'application/octet-stream')
+    if (mime === 'text/html' || mime.endsWith('xml') || classify(file.name, mime) === 'html') {
+      // 在新窗口中也隔离用户上传的活动内容，保持与内嵌预览相同的限制。
+      const html = mime === 'text/html' || classify(file.name, mime) === 'html'
+      const source = URL.createObjectURL(html ? new Blob([readerHead, content], { type: 'text/html' }) : content)
+      const frame = document.createElement('iframe')
+      frame.setAttribute('sandbox', '')
+      frame.src = source
+      frame.style.cssText = 'border:0;width:100%;height:100%;position:fixed;inset:0'
+      openBlobInNewTab(new Blob(['<!doctype html><meta charset="utf-8">', frame.outerHTML], { type: 'text/html' }))
+      window.setTimeout(() => URL.revokeObjectURL(source), 60000)
+    } else {
+      openBlobInNewTab(content)
+    }
+  }, '打开')
 }
 
 async function rename(file: VaultFile): Promise<void> {
@@ -344,8 +411,8 @@ async function rename(file: VaultFile): Promise<void> {
     if (activeFile.value?.id === file.id) {
       const updated = files.value.find((f) => f.id === file.id)
       if (updated) {
-        activeFile.value = updated
-        activeKind.value = classify(updated.name, updated.mime)
+        if (classify(updated.name, updated.mime) !== activeKind.value) await openFile(updated, true)
+        else activeFile.value = updated
       }
     }
     ElMessage.success('已重命名')
@@ -368,9 +435,7 @@ async function remove(file: VaultFile): Promise<void> {
     const repo = await getRepository()
     await repo.deleteVaultFile(file.id)
     if (activeFile.value?.id === file.id) {
-      activeFile.value = null
-      activeId.value = ''
-      resetPreview()
+      clearActiveFile()
     }
     await load()
     ElMessage.success('已删除')
@@ -379,56 +444,35 @@ async function remove(file: VaultFile): Promise<void> {
   }
 }
 
-async function copySql(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(sqlText.value)
-    ElMessage.success('SQL 已复制，请到 Supabase → SQL Editor 执行')
-  } catch {
-    const ta = document.getElementById('vault-schema-sql') as HTMLTextAreaElement | null
-    ta?.select()
-    document.execCommand('copy')
-    ElMessage.success('SQL 已复制')
-  }
-}
 </script>
 
 <template>
   <div
     class="vault-tool tb-tool-layout"
+    @keydown.esc="exitOrCloseList"
     @dragenter.prevent="onDragEnter"
     @dragover.prevent
     @dragleave.prevent="onDragLeave"
     @drop.prevent="onDrop"
   >
-    <div class="vault-header">
-      <div>
-        <div class="tb-page-title">🗄️ {{ tool.name }}</div>
-      </div>
-      <div class="vault-header-actions">
+    <div class="panel-header">
+      <h1 class="tb-page-title">{{ tool.name }}</h1>
+      <div class="panel-actions">
         <el-input
           v-model="keyword"
-          class="vault-header-search"
+          class="vault-search desktop-only"
           placeholder="搜索文件名"
+          aria-label="搜索文件名"
           clearable
-          size="small"
           :prefix-icon="resolveIcon('Search')"
         />
-        <el-select v-model="sortBy" size="small" class="vault-sort-select">
-          <el-option label="最新上传" value="time" />
-          <el-option label="按名称" value="name" />
-          <el-option label="按大小" value="size" />
+        <el-select v-model="sortBy" aria-label="文件排序" class="vault-sort desktop-only">
+          <el-option v-for="order in sortOptions" :key="order.value" :label="order.label" :value="order.value" />
         </el-select>
-        <el-button class="vault-drawer-toggle" :icon="resolveIcon('Expand')" @click="drawerOpen = true">
+        <el-button v-if="files.length" class="drawer-only" :icon="resolveIcon('Expand')" :aria-expanded="drawerOpen" aria-controls="vault-list" @click="drawerOpen = true">
           列表
         </el-button>
-        <span v-if="uploading" class="upload-status">上传中 {{ uploadDone }}/{{ uploadTotal }}</span>
-        <el-button
-          type="primary"
-          :icon="resolveIcon('Upload')"
-          :loading="uploading"
-          :disabled="uploading"
-          @click="pickFiles"
-        >
+        <el-button type="primary" :icon="resolveIcon('Upload')" :loading="uploading" :disabled="uploading" @click="pickFiles">
           上传文件
         </el-button>
         <input ref="fileInput" type="file" multiple hidden @change="onPick" />
@@ -436,7 +480,7 @@ async function copySql(): Promise<void> {
     </div>
 
     <!-- 批量上传：进度 + 失败明细 -->
-    <div v-if="uploading || uploadFailures.length > 0" class="vault-upload-panel">
+    <div v-if="uploading || uploadFailures.length > 0" class="vault-upload-panel" aria-live="polite">
       <div v-if="uploading" class="upload-progress">
         <span class="upload-progress-text">
           正在上传 {{ uploadDone }}/{{ uploadTotal }}（{{ uploadPercent }}%）
@@ -446,9 +490,9 @@ async function copySql(): Promise<void> {
       <div v-if="uploadFailures.length > 0" class="upload-failures">
         <div class="upload-failures-head">
           <span>{{ uploadFailures.length }} 个文件未能上传</span>
-          <el-icon class="op" title="关闭" @click="uploadFailures = []">
-            <component :is="resolveIcon('Close')" />
-          </el-icon>
+          <button class="op" type="button" aria-label="关闭提示" @click="uploadFailures = []">
+            <el-icon><component :is="resolveIcon('Close')" /></el-icon>
+          </button>
         </div>
         <ul class="upload-failures-list">
           <li v-for="(msg, i) in uploadFailures.slice(0, 6)" :key="i" class="tb-ellipsis">{{ msg }}</li>
@@ -457,176 +501,160 @@ async function copySql(): Promise<void> {
       </div>
     </div>
 
-    <div class="vault-content">
-      <!-- 移动端抽屉遮罩 -->
-      <div v-if="drawerOpen" class="vault-backdrop" @click="drawerOpen = false" />
-      <!-- 左侧文件列表 -->
-      <div class="vault-list" :class="{ collapsed, open: drawerOpen }" v-loading="loading">
-        <button v-if="collapsed" class="vault-collapse-btn" @click="toggleCollapse">
-          <el-icon :size="14"><component :is="resolveIcon('Expand')" /></el-icon>
-        </button>
-        <div v-else class="vault-list-top">
-          <button class="vault-collapse-btn" @click="toggleCollapse">
-            <el-icon :size="14"><component :is="resolveIcon('Fold')" /></el-icon>
-            <span>收起列表</span>
+    <div class="panel-content">
+      <div v-if="drawerOpen" class="drawer-backdrop drawer-only" @click="drawerOpen = false" />
+      <section id="vault-list" class="list-panel" aria-label="文件列表" :class="{ collapsed, open: drawerOpen }" v-loading="loading">
+        <div class="list-heading">
+          <h2>{{ keyword.trim() ? '搜索结果' : '全部文件' }}</h2>
+          <span class="list-count">{{ filteredFiles.length }}</span>
+          <button type="button" class="op desktop-only" :title="collapsed ? '展开列表' : '收起列表'" :aria-expanded="!collapsed" @click="toggleCollapse">
+            <el-icon><component :is="resolveIcon(collapsed ? 'Expand' : 'Fold')" /></el-icon>
           </button>
-          <span class="vault-count">{{ filteredFiles.length }} 个文件</span>
+          <button type="button" class="op drawer-only" aria-label="关闭文件列表" @click="drawerOpen = false">
+            <el-icon><component :is="resolveIcon('Close')" /></el-icon>
+          </button>
         </div>
 
-        <el-input
-          v-if="!collapsed"
-          v-model="keyword"
-          class="vault-drawer-search"
-          placeholder="搜索文件名"
-          clearable
-          size="small"
-          :prefix-icon="resolveIcon('Search')"
-        />
-
-        <div
-          v-for="f in filteredFiles"
-          :key="f.id"
-          class="vault-item"
-          :class="{ active: f.id === activeId, mini: collapsed }"
-          @click="openFile(f)"
-        >
-          <el-tooltip :content="f.name" placement="right" :disabled="!collapsed">
-            <div class="vault-item-icon">
-              <el-icon :size="18"><component :is="resolveIcon(kindIcon(classify(f.name, f.mime)))" /></el-icon>
-            </div>
-          </el-tooltip>
-          <template v-if="!collapsed">
-            <div class="vault-item-info">
-              <div class="vault-item-name tb-ellipsis">{{ f.name }}</div>
-              <div class="vault-item-meta tb-ellipsis">
-                {{ formatBytes(f.size) }} · {{ formatTime(f.created_at) }}
-              </div>
-            </div>
-            <div class="vault-item-actions" @click.stop>
-              <el-icon class="op" title="下载" @click="download(f)">
-                <component :is="resolveIcon('Download')" />
-              </el-icon>
-              <el-icon class="op" title="重命名" @click="rename(f)">
-                <component :is="resolveIcon('Edit')" />
-              </el-icon>
-              <el-icon class="op danger" title="删除" @click="remove(f)">
-                <component :is="resolveIcon('Delete')" />
-              </el-icon>
-            </div>
-          </template>
-        </div>
-
-        <el-empty
-          v-if="!loading && files.length === 0"
-          description="还没有文件，点击右上角上传，或直接把文件拖进来"
-          :image-size="72"
-        />
-        <el-empty
-          v-else-if="!loading && filteredFiles.length === 0"
-          description="没有匹配的文件"
-          :image-size="72"
-        />
-
-        <div v-if="!collapsed && files.length > 0" class="vault-usage">
-          <div class="vault-usage-text">
-            共占用 {{ formatBytes(totalSize) }}
-            <span class="vault-usage-hint">云端存储配额 1GB</span>
-          </div>
-          <el-progress
-            :percentage="usagePercent"
-            :show-text="false"
-            :stroke-width="4"
-            class="vault-usage-bar"
+        <div class="drawer-only vault-filters">
+          <el-input
+            v-model="keyword"
+            class="vault-search"
+            placeholder="搜索文件名"
+            aria-label="搜索文件名"
+            clearable
+            :prefix-icon="resolveIcon('Search')"
           />
+          <el-select v-model="sortBy" aria-label="文件排序" class="vault-sort">
+            <el-option v-for="order in sortOptions" :key="order.value" :label="order.label" :value="order.value" />
+          </el-select>
         </div>
-      </div>
-
-      <!-- 右侧预览区 -->
-      <div class="vault-viewer">
-        <template v-if="activeFile">
-          <div class="vault-viewer-bar">
-            <el-icon :size="16"><component :is="resolveIcon(kindIcon(activeKind))" /></el-icon>
-            <span class="vault-viewer-name tb-ellipsis">{{ activeFile.name }}</span>
-            <span class="vault-viewer-meta tb-ellipsis">
-              {{ kindLabel(activeKind) }} · {{ formatBytes(activeFile.size) }} · {{ formatTime(activeFile.created_at) }}
-            </span>
-            <span class="vault-bar-actions">
-              <el-tooltip content="下载">
-                <el-icon class="op" @click="download(activeFile)">
-                  <component :is="resolveIcon('Download')" />
-                </el-icon>
-              </el-tooltip>
-              <el-tooltip content="在新窗口打开">
-                <el-icon class="op" @click="openExternal(activeFile)">
-                  <component :is="resolveIcon('FullScreen')" />
-                </el-icon>
-              </el-tooltip>
-            </span>
+        <div ref="listArea" class="entry-scroll">
+          <div
+            v-for="f in filteredFiles"
+            :key="f.id"
+            class="entry-item"
+            :class="{ active: f.id === activeId }"
+          >
+            <button type="button" class="entry-main" :title="f.name" :aria-label="f.name" :aria-pressed="f.id === activeId" @click="openFile(f)">
+              <span class="entry-icon" :data-kind="classify(f.name, f.mime)">
+                <el-icon :size="19"><component :is="resolveIcon(kindIcon(classify(f.name, f.mime)))" /></el-icon>
+              </span>
+              <span class="entry-info">
+                <span class="entry-name tb-ellipsis">{{ f.name }}</span>
+                <span class="entry-meta tb-ellipsis" :title="formatTime(f.created_at)">
+                  {{ formatBytes(f.size) }} · {{ formatTime(f.created_at).slice(0, 10) }}
+                </span>
+              </span>
+            </button>
+            <el-dropdown trigger="click" placement="bottom-end">
+              <button type="button" class="op" :aria-label="'管理文件 ' + f.name" title="管理文件">
+                <el-icon><MoreFilled /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item :icon="resolveIcon('Download')" @click="download(f)">下载</el-dropdown-item>
+                  <el-dropdown-item :icon="resolveIcon('Edit')" @click="rename(f)">重命名</el-dropdown-item>
+                  <el-dropdown-item :icon="resolveIcon('Delete')" class="danger" @click="remove(f)">删除</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
+          <div v-if="!loading && !filteredFiles.length" class="list-message">
+            <template v-if="files.length">
+              <p>没有匹配的文件</p>
+              <el-button text @click="keyword = ''">清空搜索</el-button>
+            </template>
+            <p v-else>上传的文件会出现在这里</p>
+          </div>
+        </div>
+        <div class="list-footer">
+          <span>已用 {{ formatBytes(totalSize) }}</span>
+          <span>单文件上限 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}</span>
+        </div>
+      </section>
 
-          <div class="vault-preview" v-loading="previewLoading">
-            <div v-if="activeKind === 'image'" class="preview-center">
-              <img v-if="previewUrl" :src="previewUrl" alt="" class="preview-image" />
+      <section ref="reader" class="viewer-panel" aria-label="文件预览" tabindex="-1"
+        :class="{ 'focus-mode': focusMode }" :role="focusMode ? 'dialog' : 'region'"
+        :aria-modal="focusMode ? true : undefined" @keydown.tab="keepFocus">
+        <template v-if="activeFile">
+          <div class="preview-heading">
+            <div v-if="activeIndex !== -1 && filteredFiles.length > 1" class="file-nav">
+              <button type="button" class="op" :disabled="!previous" aria-label="上一个文件"
+                :title="previous ? '上一个文件 · ' + previous.name : '已到第一份'" @click="previous && openFile(previous)">
+                <el-icon><ArrowLeft /></el-icon>
+              </button>
+              <button type="button" class="op" :disabled="!next" aria-label="下一个文件"
+                :title="next ? '下一个文件 · ' + next.name : '已到最后一份'" @click="next && openFile(next)">
+                <el-icon><ArrowRight /></el-icon>
+              </button>
             </div>
+            <div class="entry-info" aria-live="polite">
+              <span class="preview-name tb-ellipsis" :title="activeFile.name">{{ activeFile.name }}</span>
+              <span class="preview-meta tb-ellipsis">
+                <template v-if="activeIndex !== -1">{{ activeIndex + 1 }}/{{ filteredFiles.length }} · </template>
+                {{ kindLabel(activeKind) }} · {{ formatBytes(activeFile.size) }} · {{ formatTime(activeFile.created_at) }}
+              </span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="op focus-toggle" :title="focusMode ? '退出专注阅读 (Esc)' : '专注阅读'"
+                :aria-label="focusMode ? '退出专注阅读' : '专注阅读'" :aria-pressed="focusMode"
+                @click="focusMode = !focusMode">
+                <el-icon><Close v-if="focusMode" /><FullScreen v-else /></el-icon>
+                <span>{{ focusMode ? '退出' : '专注阅读' }}</span>
+              </button>
+              <button type="button" class="op" title="下载文件" aria-label="下载文件" @click="download(activeFile)">
+                <el-icon><component :is="resolveIcon('Download')" /></el-icon>
+              </button>
+              <button type="button" class="op" title="在新窗口打开" aria-label="在新窗口打开" @click="openExternal(activeFile)">
+                <el-icon><TopRight /></el-icon>
+              </button>
+            </div>
+          </div>
+          <div class="vault-preview" v-loading="previewLoading" :key="activeId">
+            <div v-if="previewError" class="preview-unsupported" role="alert">
+              <p>{{ previewError }}</p>
+              <el-button @click="openFile(activeFile, true)">重新加载</el-button>
+            </div>
+            <div v-else-if="previewLoading && !previewSheet" aria-label="正在加载文件" />
+            <template v-else-if="activeKind === 'image'">
+              <div class="image-bar">
+                <VaultZoom v-model="imageZoom" label="适宽" />
+              </div>
+              <div class="preview-scroll image-scroll" role="region" aria-label="图片阅读" tabindex="0">
+                <img :src="previewUrl" :alt="activeFile.name" class="preview-image" :style="{width: imageZoom * 100 + '%'}"
+                  @error="previewError = '浏览器无法显示这张图片，可下载后查看。'" />
+              </div>
+            </template>
 
             <PdfPreview v-else-if="activeKind === 'pdf' && previewBlob" :blob="previewBlob" :name="activeFile?.name" />
 
-            <DocxPreview v-else-if="activeKind === 'word' && previewBlob" :blob="previewBlob" />
+            <DocxPreview v-else-if="activeKind === 'word' && previewBlob" :blob="previewBlob" :name="activeFile.name" />
 
             <iframe
-              v-else-if="activeKind === 'html'"
-              :key="previewUrl"
-              :src="previewUrl"
-              class="preview-frame"
-              sandbox=""
-            />
-
-            <iframe
-              v-else-if="activeKind === 'markdown'"
-              :key="previewHtml"
+              v-else-if="activeKind === 'html' || activeKind === 'markdown'"
               :srcdoc="previewHtml"
               class="preview-frame"
+              :title="activeFile.name"
               sandbox=""
             />
 
-            <div v-else-if="activeKind === 'sheet'" class="preview-scroll">
+            <template v-else-if="activeKind === 'sheet'">
               <div v-if="previewSheet && previewSheet.sheets.length > 1" class="sheet-tabs">
                 <button
                   v-for="name in previewSheet.sheets"
                   :key="name"
                   class="sheet-tab"
-                  :class="{ active: name === currentSheet }"
+                  :class="{ active: name === currentSheet }" :aria-pressed="name === currentSheet" type="button"
                   @click="switchSheet(name)"
                 >
                   {{ name }}
                 </button>
               </div>
-              <table v-if="previewSheet && previewSheet.rows.length" class="sheet-table">
-                <tbody>
-                  <tr v-for="(row, ri) in previewSheet.rows" :key="ri">
-                    <td v-for="(cell, ci) in row" :key="ci" :class="{ 'sheet-head': ri === 0 }">
-                      {{ cell }}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-              <el-empty v-else description="表格内容为空" :image-size="72" />
-              <div v-if="previewSheet?.truncated" class="preview-tip">
-                内容较大，仅展示前 500 行 / 60 列
-              </div>
-            </div>
+              <VaultSheetPreview v-if="previewSheet" :key="currentSheet" :sheet="previewSheet" :name="currentSheet" />
+            </template>
 
-            <div
-              v-else-if="activeKind === 'text' || activeKind === 'code'"
-              class="preview-scroll preview-code-wrap"
-            >
-              <pre class="preview-code"><span
-                v-for="l in previewLines"
-                :key="l.n"
-                class="code-line"
-              ><span class="code-no">{{ l.n }}</span><span class="code-text">{{ l.line }}</span>
-</span></pre>
-            </div>
+            <VaultTextPreview v-else-if="activeKind === 'text' || activeKind === 'code'"
+              :text="previewText" :code="activeKind === 'code'" />
 
             <div v-else-if="activeKind === 'audio'" class="preview-center">
               <audio :src="previewUrl" controls class="preview-audio" />
@@ -642,7 +670,7 @@ async function copySql(): Promise<void> {
               </el-icon>
               <div class="unsupported-name tb-ellipsis">{{ activeFile.name }}</div>
               <div class="unsupported-sub">
-                该格式暂不支持在线预览，可下载后用本地应用打开
+                暂不支持预览此格式，请下载后打开。
               </div>
               <div class="unsupported-actions">
                 <el-button type="primary" :icon="resolveIcon('Download')" @click="download(activeFile)">
@@ -651,17 +679,18 @@ async function copySql(): Promise<void> {
                 <el-button plain @click="openExternal(activeFile)">在新窗口打开</el-button>
               </div>
             </div>
-
-            <div v-if="previewError" class="preview-error">{{ previewError }}</div>
           </div>
         </template>
 
-        <el-empty
-          v-else
-          description="从左侧选择文件查看，也可以把文件直接拖到这个区域上传"
-          class="vault-empty"
-        />
-      </div>
+        <div v-else-if="!loading" class="empty-view">
+          <div class="empty-symbol"><el-icon :size="40"><FolderOpened /></el-icon></div>
+          <strong>{{ files.length ? '选择文件开始预览' : '还没有文件' }}</strong>
+          <p class="desktop-only">将文件拖到这里上传，每个文件最多 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}。</p>
+          <p v-if="!files.length" class="drawer-only">可一次选择多个文件，每个文件最多 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}。</p>
+          <el-button v-if="files.length" class="drawer-only" :icon="resolveIcon('Files')" @click="drawerOpen = true">浏览文件</el-button>
+          <el-button v-else :icon="resolveIcon('Upload')" type="primary" :loading="uploading" @click="pickFiles">上传文件</el-button>
+        </div>
+      </section>
     </div>
 
     <!-- 拖拽遮罩 -->
@@ -670,49 +699,109 @@ async function copySql(): Promise<void> {
       <span>松开鼠标即可上传</span>
     </div>
 
-    <!-- 未初始化数据表 / 存储桶时的引导 -->
-    <el-dialog v-model="sqlDialog" title="需要先在 Supabase 初始化一次" width="680px">
-      <p class="sql-tip">
-        宝库需要两样东西：一张 <code>vault_files</code> 表（存文件信息）＋ 一个名为
-        <code>vault</code> 的私有存储桶（存文件本体）。请复制下面的脚本，到
-        <b>Supabase → SQL Editor</b> 执行一次（可重复执行，不会报错）：
-      </p>
-      <textarea id="vault-schema-sql" class="sql-box" :value="sqlText" readonly rows="14" />
-      <p class="sql-tip sql-tip-sub">
-        如果脚本执行后上传仍提示存储桶不存在，就到 <b>Storage → New bucket</b>，
-        名称填 <code>vault</code>，保持 <b>Private</b> 不要勾选 public，保存即可。
-      </p>
-      <template #footer>
-        <el-button @click="sqlDialog = false">稍后再说</el-button>
-        <el-button type="primary" @click="copySql">复制 SQL</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
+<style scoped src="@/styles/itemPanels.css"></style>
 <style scoped>
 .vault-tool {
   position: relative;
 }
 
-.vault-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
+.viewer-panel {
+  container-type: inline-size;
 }
 
-.vault-header-actions {
+.viewer-panel.focus-mode {
+  position: fixed;
+  inset: 0;
+  z-index: 1800;
+  border: 0;
+  border-radius: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.file-nav {
   display: flex;
+  gap: 1px;
+}
+
+.file-nav .op:disabled {
+  opacity: .35;
+  background: transparent;
+  cursor: default;
+}
+
+.focus-toggle {
+  background: var(--tb-paper);
+  gap: 6px;
+  padding-inline: 10px;
+}
+
+.focus-toggle span {
+  font-size: 14px;
+  font-weight: 550;
+}
+
+@container (max-width: 530px) {
+  .focus-toggle span { display: none; }
+  .preview-heading .op { padding: 0; min-width: 34px; }
+  .preview-heading .panel-actions { gap: 0; }
+}
+
+.vault-filters {
+  padding: 12px 12px 4px;
   align-items: center;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
+  gap: var(--tb-space-2);
 }
 
-.upload-status {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
+.vault-search {
+  width: clamp(165px, 16vw, 240px);
+}
+
+.vault-filters .vault-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-sort {
+  width: 110px;
+}
+
+.vault-sort :deep(.el-select__wrapper),
+.vault-search :deep(.el-input__wrapper) {
+  min-height: 38px;
+}
+
+.list-footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.entry-icon {
+  border-color: transparent;
+  background: var(--tb-bg-2);
+}
+
+.entry-icon[data-kind="pdf"] {
+  background: #ffe8de;
+  color: #a4482c;
+}
+
+.entry-icon:is([data-kind="sheet"], [data-kind="image"]) {
+  background: #e3f0e5;
+  color: #376448;
+}
+
+.entry-icon:is([data-kind="audio"], [data-kind="video"], [data-kind="word"]) {
+  background: #eeebfc;
+  color: #624993;
+}
+
+.entry-icon[data-kind="archive"] {
+  background: var(--tb-primary-bg);
+  color: #74500b;
 }
 
 /* 批量上传面板 */
@@ -722,6 +811,7 @@ async function copySql(): Promise<void> {
   flex-direction: column;
   gap: var(--tb-space-2);
   background: var(--tb-bg-1);
+  border: 1px solid var(--tb-border);
   border-radius: var(--tb-radius-lg);
   box-shadow: var(--tb-shadow-card);
   padding: var(--tb-space-3) var(--tb-space-4);
@@ -734,7 +824,7 @@ async function copySql(): Promise<void> {
 }
 
 .upload-progress-text {
-  font-size: var(--tb-font-xs);
+  font-size: var(--tb-font-sm);
   color: var(--tb-text-2);
 }
 
@@ -748,7 +838,7 @@ async function copySql(): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: var(--tb-font-xs);
+  font-size: var(--tb-font-sm);
   font-weight: 600;
   color: var(--tb-danger);
 }
@@ -756,7 +846,7 @@ async function copySql(): Promise<void> {
 .upload-failures-list {
   margin: 0;
   padding-left: var(--tb-space-4);
-  font-size: var(--tb-font-xs);
+  font-size: var(--tb-font-sm);
   color: var(--tb-text-2);
   line-height: 1.7;
   max-height: 132px;
@@ -768,229 +858,11 @@ async function copySql(): Promise<void> {
   list-style: none;
 }
 
-.vault-content {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  gap: var(--tb-space-4);
-}
-
-/* ---------- 左侧列表 ---------- */
-.vault-list {
-  width: 288px;
-  flex-shrink: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  padding: var(--tb-space-3);
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-2);
-}
-
-.vault-list.collapsed {
-  width: 64px;
-  padding: var(--tb-space-2);
-}
-
-.vault-collapse-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--tb-space-1);
-  border: 1px dashed var(--tb-border);
-  background: transparent;
-  color: var(--tb-text-3);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-1) 0;
-  font-size: var(--tb-font-xs);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: all 0.16s;
-}
-
-.vault-collapse-btn:hover {
-  color: var(--tb-primary);
-  border-color: var(--tb-primary-light);
-  background: var(--tb-primary-bg);
-}
-
-/* 列表顶行：收起按钮 + 文件数同一行 */
-.vault-list-top {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-2);
-}
-
-.vault-list-top .vault-collapse-btn {
-  flex: 1;
-}
-
-/* 列表内搜索：仅移动端抽屉显示（桌面端搜索在页头） */
-.vault-drawer-search {
-  display: none;
-}
-
-/* 页头搜索框宽度（桌面端） */
-.vault-header-search {
-  width: 150px;
-}
-
-.vault-count {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  white-space: nowrap;
-}
-
-.vault-sort-select {
-  width: 106px;
-}
-
-.vault-item {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-3);
-  padding: var(--tb-space-2) var(--tb-space-3);
-  border-radius: var(--tb-radius-md);
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition: all 0.16s;
-}
-
-.vault-item:hover {
-  background: var(--tb-bg-2);
-}
-
-.vault-item.active {
-  background: var(--tb-primary-bg);
-  border-color: var(--tb-primary-light);
-}
-
-.vault-item.mini {
-  justify-content: center;
-  padding: var(--tb-space-2) 0;
-}
-
-.vault-item-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--tb-radius-md);
-  background: var(--tb-bg-2);
-  color: var(--tb-primary);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.vault-item-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.vault-item-name {
-  font-size: var(--tb-font-md);
-  font-weight: 500;
-  color: var(--tb-text-1);
-}
-
-.vault-item-meta {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  margin-top: 2px;
-}
-
-.vault-item-actions {
-  display: flex;
-  gap: var(--tb-space-2);
-  opacity: 0;
-  transition: opacity 0.16s;
-}
-
-.vault-item:hover .vault-item-actions,
-.vault-item.active .vault-item-actions {
-  opacity: 1;
-}
-
-.op {
-  cursor: pointer;
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-lg);
-}
-
-.op:hover {
-  color: var(--tb-primary);
-}
-
-.op.danger:hover {
-  color: var(--tb-danger);
-}
-
-.vault-usage {
-  margin-top: auto;
-  padding-top: var(--tb-space-2);
-  border-top: 1px solid var(--tb-border-light);
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-1);
-}
-
-.vault-usage-text {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  display: flex;
-  justify-content: space-between;
-  gap: var(--tb-space-2);
-}
-
-.vault-usage-hint {
-  color: var(--tb-text-3);
-}
-
-/* ---------- 右侧预览 ---------- */
-.vault-viewer {
-  flex: 1;
-  min-width: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.vault-viewer-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-3);
-  padding: var(--tb-space-2) var(--tb-space-4);
-  border-bottom: 1px solid var(--tb-border-light);
-  flex-shrink: 0;
-}
-
-.vault-viewer-name {
-  font-weight: 600;
-  font-size: var(--tb-font-md);
-  max-width: 38%;
-  flex-shrink: 0;
-}
-
-.vault-viewer-meta {
-  flex: 1;
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-}
-
-.vault-bar-actions {
-  display: flex;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
-}
-
 .vault-preview {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -1007,10 +879,23 @@ async function copySql(): Promise<void> {
   overflow: auto;
 }
 
+.image-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 10px;
+  background: white;
+  border-bottom: 1px solid var(--tb-border-light);
+}
+
+.image-scroll {
+  background: #ecece7;
+  padding: 12px;
+}
+
 .preview-image {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
+  display: block;
+  margin: 0 auto;
+  height: auto;
   border-radius: var(--tb-radius-md);
   box-shadow: var(--tb-shadow-card);
 }
@@ -1037,61 +922,33 @@ async function copySql(): Promise<void> {
 .preview-scroll {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow: auto;
-  background: #fff;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: stable;
 }
 
-.preview-code-wrap {
-  padding: 0;
-}
-
-.preview-code {
-  margin: 0;
-  padding: var(--tb-space-3) 0;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-  font-size: var(--tb-font-sm);
-  line-height: 1.65;
-  white-space: pre;
-}
-
-.code-line {
-  display: flex;
-  align-items: flex-start;
-}
-
-.code-no {
-  width: 52px;
-  flex-shrink: 0;
-  text-align: right;
-  padding-right: var(--tb-space-3);
-  color: var(--tb-text-3);
-  user-select: none;
-}
-
-.code-text {
-  flex: 1;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--tb-text-1);
+.preview-scroll:focus-visible {
+  outline: 2px solid #aa670c;
+  outline-offset: -2px;
 }
 
 /* 表格预览 */
 .sheet-tabs {
   display: flex;
+  flex: none;
   gap: var(--tb-space-1);
   padding: var(--tb-space-2) var(--tb-space-3) 0;
   border-bottom: 1px solid var(--tb-border-light);
-  position: sticky;
-  top: 0;
   background: #fff;
-  z-index: 1;
   overflow-x: auto;
 }
 
 .sheet-tab {
   border: none;
   background: transparent;
-  padding: var(--tb-space-1) var(--tb-space-3);
+  padding: var(--tb-space-2) var(--tb-space-3);
   font-size: var(--tb-font-sm);
   color: var(--tb-text-2);
   cursor: pointer;
@@ -1107,49 +964,21 @@ async function copySql(): Promise<void> {
 .sheet-tab.active {
   color: var(--tb-primary);
   font-weight: 600;
-  box-shadow: inset 0 -2px 0 var(--tb-primary);
-}
-
-.sheet-table {
-  border-collapse: collapse;
-  font-size: var(--tb-font-sm);
-  width: max-content;
-  min-width: 100%;
-}
-
-.sheet-table td {
-  border: 1px solid var(--tb-border-light);
-  padding: 6px 10px;
-  color: var(--tb-text-1);
-  white-space: nowrap;
-  max-width: 380px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.sheet-table td.sheet-head {
-  background: var(--tb-bg-2);
-  font-weight: 600;
-  position: sticky;
-  top: 0;
-}
-
-.preview-tip {
-  padding: var(--tb-space-2) var(--tb-space-3);
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  background: var(--tb-bg-2);
+  box-shadow: inset 0 -3px 0 var(--tb-accent);
 }
 
 /* 不支持预览 */
 .preview-unsupported {
   flex: 1;
+  min-height: 0;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: var(--tb-space-3);
   padding: var(--tb-space-5);
+  overflow: auto;
   text-align: center;
 }
 
@@ -1165,34 +994,23 @@ async function copySql(): Promise<void> {
   color: var(--tb-text-3);
 }
 
+.unsupported-actions .el-button {
+  margin-left: 0;
+}
+
 .unsupported-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: var(--tb-space-3);
   margin-top: var(--tb-space-2);
-}
-
-.preview-error {
-  position: absolute;
-  left: 50%;
-  bottom: var(--tb-space-4);
-  transform: translateX(-50%);
-  background: var(--tb-danger);
-  color: #fff;
-  font-size: var(--tb-font-xs);
-  padding: var(--tb-space-2) var(--tb-space-4);
-  border-radius: 999px;
-  max-width: 90%;
-}
-
-.vault-empty {
-  height: 100%;
 }
 
 /* 拖拽遮罩 */
 .vault-drop-mask {
   position: absolute;
   inset: 0;
-  background: rgba(24, 95, 165, 0.08);
+  background: rgb(255 246 204 / 92%);
   border: 2px dashed var(--tb-primary);
   border-radius: var(--tb-radius-lg);
   display: flex;
@@ -1203,144 +1021,7 @@ async function copySql(): Promise<void> {
   color: var(--tb-primary);
   font-size: var(--tb-font-lg);
   font-weight: 600;
-  z-index: 20;
+  z-index: 120;
   pointer-events: none;
-}
-
-/* SQL 引导对话框 */
-.sql-tip {
-  margin: 0 0 var(--tb-space-3);
-  font-size: var(--tb-font-sm);
-  color: var(--tb-text-2);
-  line-height: 1.7;
-}
-
-.sql-tip-sub {
-  margin: var(--tb-space-3) 0 0;
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-}
-
-.sql-tip code {
-  background: var(--tb-bg-2);
-  padding: 1px 4px;
-  border-radius: 4px;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-}
-
-.sql-box {
-  width: 100%;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-  font-size: var(--tb-font-xs);
-  background: var(--tb-bg-2);
-  border: 1px solid var(--tb-border);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-3);
-  color: var(--tb-text-2);
-  resize: vertical;
-  line-height: 1.6;
-}
-
-/* ---------- 移动端 ---------- */
-/* 桌面端隐藏抽屉按钮（遮罩用 v-if 控制渲染） */
-.vault-drawer-toggle {
-  display: none;
-}
-
-@media (max-width: 768px) {
-  .vault-content {
-    flex-direction: column;
-  }
-
-  .vault-drawer-toggle {
-    display: inline-flex;
-  }
-
-  .vault-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 40;
-  }
-
-  .vault-list,
-  .vault-list.collapsed {
-    position: fixed;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    z-index: 50;
-    width: min(78vw, 320px);
-    flex-direction: column;
-    align-items: stretch;
-    overflow-y: auto;
-    overflow-x: hidden;
-    flex-shrink: 0;
-    padding: var(--tb-space-3);
-    gap: var(--tb-space-2);
-    background: var(--tb-bg-1);
-    box-shadow: var(--tb-shadow-lg, 0 8px 32px rgba(0, 0, 0, 0.18));
-    transform: translateX(-105%);
-    transition: transform 0.24s ease;
-  }
-
-  .vault-list.open,
-  .vault-list.collapsed.open {
-    transform: translateX(0);
-  }
-
-  /* 移动端：搜索/排序/上传保留在页头（标题下方一行），不再只藏进抽屉 */
-  .vault-header-actions {
-    width: 100%;
-    gap: var(--tb-space-2);
-  }
-
-  .vault-header-actions .vault-header-search {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .vault-header-actions :deep(.el-select),
-  .vault-header-actions :deep(.el-button) {
-    flex-shrink: 0;
-  }
-
-  .vault-drawer-search {
-    display: flex;
-  }
-
-  .vault-list-top,
-  .vault-usage,
-  .vault-collapse-btn {
-    display: none;
-  }
-
-  .vault-list :deep(.el-input) {
-    width: auto;
-    flex-shrink: 0;
-  }
-
-  .vault-item,
-  .vault-item.mini {
-    flex-shrink: 0;
-    padding: var(--tb-space-3);
-    gap: var(--tb-space-2);
-  }
-
-  .vault-item-info {
-    max-width: none;
-  }
-
-  .vault-item-actions {
-    display: none;
-  }
-
-  .vault-viewer {
-    min-height: 420px;
-  }
-
-  .vault-header {
-    flex-direction: column;
-  }
 }
 </style>

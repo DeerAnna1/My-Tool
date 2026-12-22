@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 TOKEN = os.environ['GH_TOKEN']
 OWNER, REPO = 'DeerAnna1', 'My-Tool'
 API = 'https://api.github.com'
-ROOT = '/Users/deer/WorkBuddy/2026-08-25-16-14-54'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def req(method, path, body=None, retries=3):
     url = f'{API}{path}'

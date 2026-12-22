@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797910099086,
+      "tag": "0000_unknown_justin_hammer",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797910473017,
+      "tag": "0001_owner_link",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797911470238,
+      "tag": "0002_email_login",
+      "breakpoints": true
+    }
+  ]
+}

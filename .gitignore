@@ -21,3 +21,20 @@ toolbox-site.zip
 
 # 日志
 *.log
+
+# 只发布源码。构建结果及个人部署绑定留在本地。
+/dist/
+/.openai/
+/.wrangler/
+/.sites-runtime/
+.env*
+.dev.vars*
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite*
+*.db
+*.sql.gz
+/backups/
+/exports/

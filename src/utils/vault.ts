@@ -3,10 +3,10 @@
  * 支持任意格式上传；能在线预览的格式走原生渲染，其余提供下载 / 新窗口打开
  */
 
-/** 单文件体积上限（Supabase 免费版对象存储单文件上限为 50MB） */
+/** 宝库单文件体积上限 */
 export const MAX_VAULT_FILE_SIZE = 50 * 1024 * 1024
 
-/** Supabase 免费版对象存储总量配额，仅用于界面用量提示 */
+/** @deprecated 旧版的参考值，仅用于兼容原有测试，不参与用量统计或上传限制。 */
 export const VAULT_QUOTA_BYTES = 1024 * 1024 * 1024
 
 export type PreviewKind =
