@@ -1,109 +1,71 @@
 <script setup lang="ts">
-/**
- * Word (.docx) 预览：用 docx-preview 在浏览器内解析并渲染成 HTML
- * 解析库按需懒加载，只有真正打开 .docx 时才下载。
- * 说明：.doc（97-2003 老格式）是二进制格式，浏览器端无可靠解析方案，走下载路径。
- */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { readerHead } from '@/utils/vaultReader'
+import VaultZoom from './VaultZoom.vue'
 
-const props = defineProps<{ blob: Blob }>()
-
-const containerRef = ref<HTMLDivElement | null>(null)
-const loading = ref(true)
+const props = defineProps<{ blob: Blob; name?: string }>()
+const source = ref('')
 const error = ref('')
+const zoom = ref(1)
+let revision = 0
 
-async function loadDocx(): Promise<void> {
-  loading.value = true
+// 将生成的样式、表格和分页限制在文档自己的沙箱中，整篇文档共用一个滚动区域。
+const layout = `<style>
+  body { margin: 0; background: #ecece7; }
+  body .docx-wrapper { background: transparent; padding: 12px; gap: 12px; }
+  body .docx-wrapper > section.docx {
+    margin: 0; box-shadow: 0 2px 6px #372d181a; max-width: 100%; overflow: visible;
+  }
+  .docx article { min-width: 0; }
+  .docx p, .docx span { overflow-wrap: anywhere; }
+  .docx img { max-width: 100%; object-fit: contain; }
+  @media (max-width: 840px) {
+    body .docx-wrapper { padding: 6px; gap: 8px; }
+    body .docx-wrapper > section.docx { padding-inline: clamp(14px, 5vw, 48px) !important; }
+    .docx table { max-width: 100%; }
+  }
+</style></body></html>`
+
+async function loadDocx() {
+  const id = ++revision
+  source.value = ''
   error.value = ''
-  const el = containerRef.value
-  if (!el) return
-  el.innerHTML = ''
+  zoom.value = 1
   try {
     const { renderAsync } = await import('docx-preview')
-    await renderAsync(props.blob, el, undefined, {
-      className: 'docx',
-      inWrapper: true,
-      hideWrapperOnPrint: false,
-      breakPages: true,
-      ignoreWidth: false,
-      ignoreHeight: true, // 高度自适应，避免长文档被裁
-      ignoreFonts: false,
-      renderHeaders: true,
-      renderFooters: true,
-      renderFootnotes: true,
-      useBase64URL: true // 内嵌图片不依赖外部 URL，避免沙箱环境取图失败
+    if (revision !== id) return
+    const host = document.createElement('div')
+    await renderAsync(props.blob, host, undefined, {
+      inWrapper: true, breakPages: true, ignoreHeight: true, useBase64URL: true,
+      renderHeaders: true, renderFooters: true, renderFootnotes: true, renderAltChunks: false
     })
+    if (revision === id) source.value = readerHead + '</head><body>' + host.innerHTML + layout
   } catch (e) {
-    error.value = e instanceof Error ? e.message : 'Word 文档解析失败'
-  } finally {
-    loading.value = false
+    if (revision === id) error.value = e instanceof Error ? e.message : 'Word 文档解析失败'
   }
 }
 
-watch(() => props.blob, () => void loadDocx())
-onMounted(() => void loadDocx())
-onBeforeUnmount(() => {
-  if (containerRef.value) containerRef.value.innerHTML = ''
-})
+watch(() => props.blob, loadDocx)
+onMounted(loadDocx)
+onBeforeUnmount(() => { revision++ })
 </script>
 
 <template>
-  <div class="docx-scroll" v-loading="loading">
-    <div ref="containerRef" class="docx-host" />
-    <div v-if="error" class="docx-error">
-      <p>Word 文档渲染失败：{{ error }}</p>
-      <p class="docx-error-sub">可以改用「下载」后在本地 Word / WPS 中打开</p>
-    </div>
+  <div v-if="source" class="docx-wrap">
+    <div class="docx-bar"><VaultZoom v-model="zoom" label="重置" /></div>
+    <iframe class="docx-frame" sandbox="" :title="name || 'Word 文档'" :srcdoc="source" :style="{ zoom }" />
   </div>
+  <div v-else-if="error" class="docx-status" role="alert">
+    <p>Word 文档加载失败，{{ error }}</p>
+    <el-button @click="loadDocx">重新解析</el-button>
+  </div>
+  <div v-else class="docx-status" role="status">正在解析 Word 文档…</div>
 </template>
 
 <style scoped>
-.docx-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  background: #6b7280;
-  padding: var(--tb-space-4);
-}
-
-.docx-host {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-/* docx-preview 生成的容器（穿透 scoped 样式） */
-.docx-host :deep(.docx-wrapper) {
-  background: transparent;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--tb-space-4);
-}
-
-.docx-host :deep(.docx-wrapper > section.docx) {
-  background: #fff;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.25);
-  margin: 0;
-  max-width: 100%;
-  overflow-x: auto;
-}
-
-.docx-error {
-  margin: var(--tb-space-6) auto;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-4) var(--tb-space-5);
-  text-align: center;
-  color: var(--tb-text-1);
-  font-size: var(--tb-font-sm);
-  max-width: 420px;
-}
-
-.docx-error-sub {
-  margin-top: var(--tb-space-2);
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-xs);
-}
+.docx-wrap { flex:1; min-height:0; display:flex; flex-direction:column; }
+.docx-bar { padding:4px 10px; background:white; display:flex; justify-content:flex-end; border-bottom:1px solid var(--tb-border-light); }
+.docx-frame { flex:1; min-height:0; width:100%; border:none; display:block; }
+.docx-status { padding:18px; margin:auto; overflow:auto; overflow-wrap:anywhere; text-align:center; }
+.docx-status p { margin-bottom:12px; }
 </style>

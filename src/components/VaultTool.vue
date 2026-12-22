@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { TopRight, FolderOpened, MoreFilled } from '@element-plus/icons-vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { TopRight, FolderOpened, MoreFilled, ArrowLeft, ArrowRight, FullScreen, Close } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getRepository } from '@/data/repository'
 import type { Tool, VaultFile } from '@/data/types'
@@ -18,9 +18,13 @@ import {
   MAX_VAULT_FILE_SIZE,
   type PreviewKind
 } from '@/utils/vault'
-import { csvToSheet, isBinarySheet, parseSheet, readText, renderMarkdown, withLineNumbers, type SheetPreview } from '@/utils/preview'
+import { csvToSheet, isBinarySheet, parseSheet, readText, renderMarkdown, type SheetPreview } from '@/utils/preview'
 import PdfPreview from '@/components/PdfPreview.vue'
 import DocxPreview from '@/components/DocxPreview.vue'
+import { readerHead } from '@/utils/vaultReader'
+import VaultSheetPreview from './VaultSheetPreview.vue'
+import VaultZoom from './VaultZoom.vue'
+import VaultTextPreview from './VaultTextPreview.vue'
 
 const props = defineProps<{ tool: Tool }>()
 
@@ -139,8 +143,7 @@ async function load(): Promise<void> {
     const repo = await getRepository()
     files.value = await repo.getVaultFiles()
     if (activeId.value && !files.value.some((f) => f.id === activeId.value)) {
-      activeId.value = ''
-      resetPreview()
+      clearActiveFile()
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : '加载宝库失败'
@@ -178,12 +181,48 @@ const previewError = ref('')
 const previewUrl = ref('')
 const previewHtml = ref('')
 const previewText = ref('')
-const previewSheet = ref<SheetPreview | null>(null)
+const previewSheet = shallowRef<SheetPreview | null>(null)
 const currentSheet = ref('')
 /** PDF / Word 交给画布或 DOM 渲染组件，直接保存原始 Blob */
 const previewBlob = ref<Blob | null>(null)
 
+const reader = ref<HTMLElement>()
+const focusMode = ref(false)
+const imageZoom = ref(1)
+const activeIndex = computed(() => filteredFiles.value.findIndex(f => f.id === activeId.value))
+const previous = computed(() => activeIndex.value > 0 ? filteredFiles.value[activeIndex.value - 1] : null)
+const next = computed(() => activeIndex.value >= 0 ? filteredFiles.value[activeIndex.value + 1] : null)
+const listArea = ref<HTMLDivElement>()
+let requestId = 0
 let currentObjectUrl = ''
+
+function exitOrCloseList() {
+  if (drawerOpen.value) drawerOpen.value = false
+  else focusMode.value = false
+}
+
+// 专注阅读时让 Tab 键在阅读面板内循环，退出时原按钮保持焦点。
+function keepFocus(event: KeyboardEvent) {
+  if (!focusMode.value || !reader.value) return
+  const items = reader.value.querySelectorAll<HTMLElement>(
+    'button:not(:disabled), input:not(:disabled), [tabindex="0"], iframe, video[controls], audio[controls]'
+  )
+  const first = items[0], last = items[items.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last?.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first?.focus()
+  }
+}
+
+function clearActiveFile() {
+  activeId.value = ''
+  activeFile.value = null
+  focusMode.value = false
+  resetPreview()
+}
 
 function releaseObjectUrl(): void {
   if (currentObjectUrl) {
@@ -193,6 +232,9 @@ function releaseObjectUrl(): void {
 }
 
 function resetPreview(): void {
+  requestId++
+  previewLoading.value = false
+  imageZoom.value = 1
   releaseObjectUrl()
   previewUrl.value = ''
   previewHtml.value = ''
@@ -203,7 +245,7 @@ function resetPreview(): void {
   previewError.value = ''
 }
 
-onBeforeUnmount(releaseObjectUrl)
+onBeforeUnmount(resetPreview)
 
 function makeObjectUrl(blob: Blob): string {
   releaseObjectUrl()
@@ -211,14 +253,13 @@ function makeObjectUrl(blob: Blob): string {
   return currentObjectUrl
 }
 
-const previewLines = computed(() => withLineNumbers(previewText.value))
-
 function markdownDoc(body: string): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><base target="_blank">
+  return `${readerHead}<base target="_blank">
 <style>
-  body { margin:0; padding:24px 28px; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  body { margin:0 auto; max-width:76ch; overflow-wrap:anywhere; padding:clamp(14px,4vw,36px); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
          font-size:16px; line-height:1.75; color:#2b2924; background:#fff; }
   h1,h2,h3,h4 { line-height:1.35; margin:1.4em 0 .6em; font-weight:600; }
+  body > :first-child { margin-top:0; }
   h1 { font-size:24px; border-bottom:1px solid #e9e6de; padding-bottom:.3em; }
   h2 { font-size:20px; border-bottom:1px solid #eeece6; padding-bottom:.25em; }
   h3 { font-size:17px; } h4 { font-size:15px; }
@@ -237,19 +278,32 @@ function markdownDoc(body: string): string {
 </style></head><body>${body}</body></html>`
 }
 
-async function openFile(file: VaultFile): Promise<void> {
+async function openFile(file: VaultFile, force = false): Promise<void> {
+  const fromDrawer = drawerOpen.value
+  drawerOpen.value = false
+  // 再点同一份文件时保留页码和滚动位置。
+  if (!force && activeId.value === file.id && !previewError.value) {
+    if (fromDrawer) reader.value?.focus({ preventScroll: true })
+    return
+  }
   activeId.value = file.id
   activeFile.value = file
   activeKind.value = classify(file.name, file.mime)
-  // 移动端抽屉：选中后自动收回
-  drawerOpen.value = false
   resetPreview()
+  const id = requestId
+  const kind = activeKind.value
   previewLoading.value = true
+  nextTick(() => {
+    if (id !== requestId) return
+    if (fromDrawer) reader.value?.focus({ preventScroll: true })
+    else if (!focusMode.value) listArea.value?.querySelector('.entry-item.active')?.scrollIntoView({ block: 'nearest' })
+  })
 
   try {
     const repo = await getRepository()
+    if (id !== requestId) return
     const blob = await repo.readVaultFile(file)
-    const kind = activeKind.value
+    if (id !== requestId) return
 
     if (kind === 'image') {
       previewUrl.value = makeObjectUrl(new Blob([blob], { type: file.mime || 'image/*' }))
@@ -258,38 +312,45 @@ async function openFile(file: VaultFile): Promise<void> {
     } else if (kind === 'word') {
       previewBlob.value = new Blob([blob], { type: file.mime || blob.type })
     } else if (kind === 'html') {
-      previewUrl.value = makeObjectUrl(new Blob([blob], { type: 'text/html' }))
+      const html = await readText(blob)
+      if (id === requestId) previewHtml.value = readerHead + html
     } else if (kind === 'audio') {
       previewUrl.value = makeObjectUrl(new Blob([blob], { type: file.mime || 'audio/mpeg' }))
     } else if (kind === 'video') {
       previewUrl.value = makeObjectUrl(new Blob([blob], { type: file.mime || 'video/mp4' }))
     } else if (kind === 'markdown') {
-      previewHtml.value = markdownDoc(await renderMarkdown(await readText(blob)))
+      const body = await renderMarkdown(await readText(blob))
+      if (id === requestId) previewHtml.value = markdownDoc(body)
     } else if (kind === 'text' || kind === 'code') {
-      previewText.value = await readText(blob)
+      const text = await readText(blob)
+      if (id === requestId) previewText.value = text
     } else if (kind === 'sheet') {
-      previewSheet.value = isBinarySheet(file.name) ? await parseSheet(blob) : csvToSheet(await readText(blob))
-      currentSheet.value = previewSheet.value.sheets[0] ?? ''
+      const sheet = isBinarySheet(file.name) ? await parseSheet(blob) : csvToSheet(await readText(blob))
+      if (id !== requestId) return
+      previewBlob.value = blob
+      previewSheet.value = sheet
+      currentSheet.value = sheet.sheets[0] ?? ''
     }
   } catch (e) {
-    previewError.value = e instanceof Error ? e.message : '文件读取失败'
+    if (id === requestId) previewError.value = e instanceof Error ? e.message : '文件读取失败'
   } finally {
-    previewLoading.value = false
+    if (id === requestId) previewLoading.value = false
   }
 }
 
 async function switchSheet(name: string): Promise<void> {
-  if (!activeFile.value) return
+  if (!previewBlob.value || name === currentSheet.value || previewLoading.value) return
+  const id = ++requestId
   previewLoading.value = true
   try {
-    const repo = await getRepository()
-    const blob = await repo.readVaultFile(activeFile.value)
-    previewSheet.value = await parseSheet(blob, name)
+    const sheet = await parseSheet(previewBlob.value, name)
+    if (id !== requestId) return
+    previewSheet.value = sheet
     currentSheet.value = name
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '切换工作表失败')
+    if (id === requestId) ElMessage.error(e instanceof Error ? e.message : '切换工作表失败')
   } finally {
-    previewLoading.value = false
+    if (id === requestId) previewLoading.value = false
   }
 }
 
@@ -297,7 +358,7 @@ async function switchSheet(name: string): Promise<void> {
 async function withBlob(file: VaultFile, fn: (blob: Blob) => void, action: string): Promise<void> {
   try {
     const repo = await getRepository()
-    const blob = await repo.readVaultFile(file)
+    const blob = activeFile.value?.id === file.id && previewBlob.value ? previewBlob.value : await repo.readVaultFile(file)
     fn(blob)
   } catch (e) {
     ElMessage.error(`${action}失败：${e instanceof Error ? e.message : '未知错误'}`)
@@ -314,7 +375,8 @@ function openExternal(file: VaultFile): void {
     const content = blob.slice(0, blob.size, mime || 'application/octet-stream')
     if (mime === 'text/html' || mime.endsWith('xml') || classify(file.name, mime) === 'html') {
       // 在新窗口中也隔离用户上传的活动内容，保持与内嵌预览相同的限制。
-      const source = URL.createObjectURL(content)
+      const html = mime === 'text/html' || classify(file.name, mime) === 'html'
+      const source = URL.createObjectURL(html ? new Blob([readerHead, content], { type: 'text/html' }) : content)
       const frame = document.createElement('iframe')
       frame.setAttribute('sandbox', '')
       frame.src = source
@@ -349,8 +411,8 @@ async function rename(file: VaultFile): Promise<void> {
     if (activeFile.value?.id === file.id) {
       const updated = files.value.find((f) => f.id === file.id)
       if (updated) {
-        activeFile.value = updated
-        activeKind.value = classify(updated.name, updated.mime)
+        if (classify(updated.name, updated.mime) !== activeKind.value) await openFile(updated, true)
+        else activeFile.value = updated
       }
     }
     ElMessage.success('已重命名')
@@ -373,9 +435,7 @@ async function remove(file: VaultFile): Promise<void> {
     const repo = await getRepository()
     await repo.deleteVaultFile(file.id)
     if (activeFile.value?.id === file.id) {
-      activeFile.value = null
-      activeId.value = ''
-      resetPreview()
+      clearActiveFile()
     }
     await load()
     ElMessage.success('已删除')
@@ -389,7 +449,7 @@ async function remove(file: VaultFile): Promise<void> {
 <template>
   <div
     class="vault-tool tb-tool-layout"
-    @keydown.esc="drawerOpen = false"
+    @keydown.esc="exitOrCloseList"
     @dragenter.prevent="onDragEnter"
     @dragover.prevent
     @dragleave.prevent="onDragLeave"
@@ -468,7 +528,7 @@ async function remove(file: VaultFile): Promise<void> {
             <el-option v-for="order in sortOptions" :key="order.value" :label="order.label" :value="order.value" />
           </el-select>
         </div>
-        <div class="entry-scroll">
+        <div ref="listArea" class="entry-scroll">
           <div
             v-for="f in filteredFiles"
             :key="f.id"
@@ -513,16 +573,35 @@ async function remove(file: VaultFile): Promise<void> {
         </div>
       </section>
 
-      <section class="viewer-panel" aria-label="文件预览">
+      <section ref="reader" class="viewer-panel" aria-label="文件预览" tabindex="-1"
+        :class="{ 'focus-mode': focusMode }" :role="focusMode ? 'dialog' : 'region'"
+        :aria-modal="focusMode ? true : undefined" @keydown.tab="keepFocus">
         <template v-if="activeFile">
           <div class="preview-heading">
-            <div class="entry-info">
+            <div v-if="activeIndex !== -1 && filteredFiles.length > 1" class="file-nav">
+              <button type="button" class="op" :disabled="!previous" aria-label="上一个文件"
+                :title="previous ? '上一个文件 · ' + previous.name : '已到第一份'" @click="previous && openFile(previous)">
+                <el-icon><ArrowLeft /></el-icon>
+              </button>
+              <button type="button" class="op" :disabled="!next" aria-label="下一个文件"
+                :title="next ? '下一个文件 · ' + next.name : '已到最后一份'" @click="next && openFile(next)">
+                <el-icon><ArrowRight /></el-icon>
+              </button>
+            </div>
+            <div class="entry-info" aria-live="polite">
               <span class="preview-name tb-ellipsis" :title="activeFile.name">{{ activeFile.name }}</span>
               <span class="preview-meta tb-ellipsis">
+                <template v-if="activeIndex !== -1">{{ activeIndex + 1 }}/{{ filteredFiles.length }} · </template>
                 {{ kindLabel(activeKind) }} · {{ formatBytes(activeFile.size) }} · {{ formatTime(activeFile.created_at) }}
               </span>
             </div>
             <div class="panel-actions">
+              <button type="button" class="op focus-toggle" :title="focusMode ? '退出专注阅读 (Esc)' : '专注阅读'"
+                :aria-label="focusMode ? '退出专注阅读' : '专注阅读'" :aria-pressed="focusMode"
+                @click="focusMode = !focusMode">
+                <el-icon><Close v-if="focusMode" /><FullScreen v-else /></el-icon>
+                <span>{{ focusMode ? '退出' : '专注阅读' }}</span>
+              </button>
               <button type="button" class="op" title="下载文件" aria-label="下载文件" @click="download(activeFile)">
                 <el-icon><component :is="resolveIcon('Download')" /></el-icon>
               </button>
@@ -531,71 +610,51 @@ async function remove(file: VaultFile): Promise<void> {
               </button>
             </div>
           </div>
-          <div class="vault-preview" v-loading="previewLoading">
-            <div v-if="activeKind === 'image'" class="preview-center">
-              <img v-if="previewUrl" :src="previewUrl" :alt="activeFile.name" class="preview-image" />
+          <div class="vault-preview" v-loading="previewLoading" :key="activeId">
+            <div v-if="previewError" class="preview-unsupported" role="alert">
+              <p>{{ previewError }}</p>
+              <el-button @click="openFile(activeFile, true)">重新加载</el-button>
             </div>
+            <div v-else-if="previewLoading && !previewSheet" aria-label="正在加载文件" />
+            <template v-else-if="activeKind === 'image'">
+              <div class="image-bar">
+                <VaultZoom v-model="imageZoom" label="适宽" />
+              </div>
+              <div class="preview-scroll image-scroll" role="region" aria-label="图片阅读" tabindex="0">
+                <img :src="previewUrl" :alt="activeFile.name" class="preview-image" :style="{width: imageZoom * 100 + '%'}"
+                  @error="previewError = '浏览器无法显示这张图片，可下载后查看。'" />
+              </div>
+            </template>
 
             <PdfPreview v-else-if="activeKind === 'pdf' && previewBlob" :blob="previewBlob" :name="activeFile?.name" />
 
-            <DocxPreview v-else-if="activeKind === 'word' && previewBlob" :blob="previewBlob" />
+            <DocxPreview v-else-if="activeKind === 'word' && previewBlob" :blob="previewBlob" :name="activeFile.name" />
 
             <iframe
-              v-else-if="activeKind === 'html'"
-              :key="previewUrl"
-              :src="previewUrl"
-              class="preview-frame"
-              :title="activeFile.name"
-              sandbox=""
-            />
-
-            <iframe
-              v-else-if="activeKind === 'markdown'"
-              :key="previewHtml"
+              v-else-if="activeKind === 'html' || activeKind === 'markdown'"
               :srcdoc="previewHtml"
               class="preview-frame"
               :title="activeFile.name"
               sandbox=""
             />
 
-            <div v-else-if="activeKind === 'sheet'" class="preview-scroll">
+            <template v-else-if="activeKind === 'sheet'">
               <div v-if="previewSheet && previewSheet.sheets.length > 1" class="sheet-tabs">
                 <button
                   v-for="name in previewSheet.sheets"
                   :key="name"
                   class="sheet-tab"
-                  :class="{ active: name === currentSheet }"
+                  :class="{ active: name === currentSheet }" :aria-pressed="name === currentSheet" type="button"
                   @click="switchSheet(name)"
                 >
                   {{ name }}
                 </button>
               </div>
-              <table v-if="previewSheet && previewSheet.rows.length" class="sheet-table">
-                <tbody>
-                  <tr v-for="(row, ri) in previewSheet.rows" :key="ri">
-                    <td v-for="(cell, ci) in row" :key="ci" :class="{ 'sheet-head': ri === 0 }">
-                      {{ cell }}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-              <el-empty v-else description="表格内容为空" :image-size="72" />
-              <div v-if="previewSheet?.truncated" class="preview-tip">
-                内容较大，仅展示前 500 行 / 60 列
-              </div>
-            </div>
+              <VaultSheetPreview v-if="previewSheet" :key="currentSheet" :sheet="previewSheet" :name="currentSheet" />
+            </template>
 
-            <div
-              v-else-if="activeKind === 'text' || activeKind === 'code'"
-              class="preview-scroll preview-code-wrap"
-            >
-              <pre class="preview-code"><span
-                v-for="l in previewLines"
-                :key="l.n"
-                class="code-line"
-              ><span class="code-no">{{ l.n }}</span><span class="code-text">{{ l.line }}</span>
-</span></pre>
-            </div>
+            <VaultTextPreview v-else-if="activeKind === 'text' || activeKind === 'code'"
+              :text="previewText" :code="activeKind === 'code'" />
 
             <div v-else-if="activeKind === 'audio'" class="preview-center">
               <audio :src="previewUrl" controls class="preview-audio" />
@@ -620,8 +679,6 @@ async function remove(file: VaultFile): Promise<void> {
                 <el-button plain @click="openExternal(activeFile)">在新窗口打开</el-button>
               </div>
             </div>
-
-            <div v-if="previewError" class="preview-error">{{ previewError }}</div>
           </div>
         </template>
 
@@ -649,6 +706,47 @@ async function remove(file: VaultFile): Promise<void> {
 <style scoped>
 .vault-tool {
   position: relative;
+}
+
+.viewer-panel {
+  container-type: inline-size;
+}
+
+.viewer-panel.focus-mode {
+  position: fixed;
+  inset: 0;
+  z-index: 1800;
+  border: 0;
+  border-radius: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+.file-nav {
+  display: flex;
+  gap: 1px;
+}
+
+.file-nav .op:disabled {
+  opacity: .35;
+  background: transparent;
+  cursor: default;
+}
+
+.focus-toggle {
+  background: var(--tb-paper);
+  gap: 6px;
+  padding-inline: 10px;
+}
+
+.focus-toggle span {
+  font-size: 14px;
+  font-weight: 550;
+}
+
+@container (max-width: 530px) {
+  .focus-toggle span { display: none; }
+  .preview-heading .op { padding: 0; min-width: 34px; }
+  .preview-heading .panel-actions { gap: 0; }
 }
 
 .vault-filters {
@@ -763,6 +861,8 @@ async function remove(file: VaultFile): Promise<void> {
 .vault-preview {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -779,10 +879,23 @@ async function remove(file: VaultFile): Promise<void> {
   overflow: auto;
 }
 
+.image-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 10px;
+  background: white;
+  border-bottom: 1px solid var(--tb-border-light);
+}
+
+.image-scroll {
+  background: #ecece7;
+  padding: 12px;
+}
+
 .preview-image {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
+  display: block;
+  margin: 0 auto;
+  height: auto;
   border-radius: var(--tb-radius-md);
   box-shadow: var(--tb-shadow-card);
 }
@@ -809,61 +922,33 @@ async function remove(file: VaultFile): Promise<void> {
 .preview-scroll {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow: auto;
-  background: #fff;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: stable;
 }
 
-.preview-code-wrap {
-  padding: 0;
-}
-
-.preview-code {
-  margin: 0;
-  padding: var(--tb-space-3) 0;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-  font-size: var(--tb-font-sm);
-  line-height: 1.65;
-  white-space: pre;
-}
-
-.code-line {
-  display: flex;
-  align-items: flex-start;
-}
-
-.code-no {
-  width: 52px;
-  flex-shrink: 0;
-  text-align: right;
-  padding-right: var(--tb-space-3);
-  color: var(--tb-text-3);
-  user-select: none;
-}
-
-.code-text {
-  flex: 1;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--tb-text-1);
+.preview-scroll:focus-visible {
+  outline: 2px solid #aa670c;
+  outline-offset: -2px;
 }
 
 /* 表格预览 */
 .sheet-tabs {
   display: flex;
+  flex: none;
   gap: var(--tb-space-1);
   padding: var(--tb-space-2) var(--tb-space-3) 0;
   border-bottom: 1px solid var(--tb-border-light);
-  position: sticky;
-  top: 0;
   background: #fff;
-  z-index: 1;
   overflow-x: auto;
 }
 
 .sheet-tab {
   border: none;
   background: transparent;
-  padding: var(--tb-space-1) var(--tb-space-3);
+  padding: var(--tb-space-2) var(--tb-space-3);
   font-size: var(--tb-font-sm);
   color: var(--tb-text-2);
   cursor: pointer;
@@ -882,40 +967,11 @@ async function remove(file: VaultFile): Promise<void> {
   box-shadow: inset 0 -3px 0 var(--tb-accent);
 }
 
-.sheet-table {
-  border-collapse: collapse;
-  font-size: var(--tb-font-sm);
-  width: max-content;
-  min-width: 100%;
-}
-
-.sheet-table td {
-  border: 1px solid var(--tb-border-light);
-  padding: 6px 10px;
-  color: var(--tb-text-1);
-  white-space: nowrap;
-  max-width: 380px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.sheet-table td.sheet-head {
-  background: var(--tb-bg-2);
-  font-weight: 600;
-  position: sticky;
-  top: 0;
-}
-
-.preview-tip {
-  padding: var(--tb-space-2) var(--tb-space-3);
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  background: var(--tb-bg-2);
-}
-
 /* 不支持预览 */
 .preview-unsupported {
   flex: 1;
+  min-height: 0;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -948,19 +1004,6 @@ async function remove(file: VaultFile): Promise<void> {
   justify-content: center;
   gap: var(--tb-space-3);
   margin-top: var(--tb-space-2);
-}
-
-.preview-error {
-  position: absolute;
-  left: 50%;
-  bottom: var(--tb-space-4);
-  transform: translateX(-50%);
-  background: var(--tb-danger);
-  color: #fff;
-  font-size: var(--tb-font-xs);
-  padding: var(--tb-space-2) var(--tb-space-4);
-  border-radius: 999px;
-  max-width: 90%;
 }
 
 /* 拖拽遮罩 */
