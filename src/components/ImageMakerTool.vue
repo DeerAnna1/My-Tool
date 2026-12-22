@@ -100,8 +100,8 @@ async function loadHistory(): Promise<void> {
     const repo = await getRepository()
     history.value = await repo.getImageHistory()
     const configs = await repo.getApiConfigs()
-    apiConfigs.value = configs
-    if (!selectedApiId.value && configs.length > 0) selectedApiId.value = configs[0].id
+    apiConfigs.value = configs.filter((c) => c.api_key?.trim())
+    if (!selectedApi.value) selectedApiId.value = apiConfigs.value[0]?.id || ''
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '加载历史失败')
   }
@@ -255,7 +255,7 @@ onMounted(loadHistory)
           <div v-if="!hasApi" class="im-ai-empty">
             <el-alert type="info" :closable="false" show-icon>
               <template #title>尚未配置 AI API 密钥</template>
-              AI 风格需要一个图像生成 API（OpenAI / Stability / 兼容接口）。请到「设置 → API 密钥管理」添加。本地特效无需密钥，可先用起来。
+              请在「设置」里添加或补全图像生成服务的密钥。本地特效可直接使用。
             </el-alert>
             <el-button type="primary" plain size="small" class="im-ai-go" @click="router.push({ name: 'settings' })">
               前往设置

@@ -47,7 +47,7 @@ export interface AuthUser {
 
 /**
  * 宝库文件：支持任意格式（图片 / Excel / PDF / Markdown / 音视频 / 压缩包…）
- * - 文件本体：Supabase Storage 私有桶 vault，路径 "{user_id}/{file_id}.{ext}"
+ * - 文件本体存放在本站的私有对象存储中
  * - 数据库只存元数据；列表查询不碰文件本体，因此列表加载与文件大小无关
  * - 同一账号在任意设备登录，看到的都是同一份文件
  */
@@ -56,14 +56,13 @@ export interface VaultFile {
   name: string
   mime: string
   size: number
-  /** Storage 桶内路径（读取/删除文件本体时使用） */
+  /** 服务端分配的对象路径，客户端不拼接用户 ID */
   path: string
   created_at: string
 }
 
 /**
- * 备忘录附件：文件本体同样存 Storage 私有桶 vault，
- * 路径 "{user_id}/notes/{note_id}/{asset_id}.{ext}"（目录首层仍是 uid，复用既有隔离策略）
+ * 备忘录附件与宝库文件一样存放在本站私有对象存储中。
  * 正文里用自定义协议 asset:{id} 引用，渲染前替换成临时 blob URL。
  */
 export interface NoteAttachment {

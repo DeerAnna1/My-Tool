@@ -1,15 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { useAuthStore } from '@/stores/auth'
+import { signOut } from '@/data/account'
 import { useToolsStore } from '@/stores/tools'
 import Sidebar from '@/components/Sidebar.vue'
 import { resolveIcon } from '@/utils/iconMap'
 
 const route = useRoute()
 const router = useRouter()
-const auth = useAuthStore()
 const tools = useToolsStore()
 
 /** 移动端一级工具菜单抽屉 */
@@ -23,19 +21,23 @@ watch(
   }
 )
 
-onMounted(async () => {
-  await auth.init()
-  if (auth.isLoggedIn && !tools.loaded) {
-    await tools.load()
-  }
-})
+const loading = ref(false)
+const loadError = ref('')
 
-async function mobileLogout(): Promise<void> {
-  await auth.signOut()
-  tools.$reset()
-  ElMessage.success('已退出登录')
-  router.push({ name: 'login' })
+async function loadTools(): Promise<void> {
+  if (tools.loaded || loading.value) return
+  loading.value = true
+  loadError.value = ''
+  try {
+    await tools.load()
+  } catch (e) {
+    loadError.value = e instanceof Error ? e.message : '暂时无法加载工具，请重试。'
+  } finally {
+    loading.value = false
+  }
 }
+
+onMounted(loadTools)
 </script>
 
 <template>
@@ -52,9 +54,9 @@ async function mobileLogout(): Promise<void> {
         <el-icon :size="20" color="#d3dae4" @click="router.push({ name: 'settings' })">
           <component :is="resolveIcon('Setting')" />
         </el-icon>
-        <el-icon :size="20" color="#d3dae4" @click="mobileLogout">
-          <component :is="resolveIcon('SwitchButton')" />
-        </el-icon>
+        <button type="button" @click="signOut()" aria-label="退出登录" class="mobile-logout">
+          <el-icon :size="20" color="#d3dae4"><component :is="resolveIcon('SwitchButton')" /></el-icon>
+        </button>
       </span>
     </header>
 
@@ -65,7 +67,13 @@ async function mobileLogout(): Promise<void> {
       </div>
       <div class="sidebar-backdrop" :class="{ open: drawerOpen }" @click="drawerOpen = false"></div>
       <main class="shell-main">
-        <router-view :key="route.fullPath" />
+        <el-result v-if="loadError" icon="warning" title="工具列表未能加载" :sub-title="loadError">
+          <template #extra>
+            <el-button type="primary" @click="loadTools">重新加载</el-button>
+          </template>
+        </el-result>
+        <router-view v-else-if="tools.loaded" :key="route.fullPath" />
+        <div v-else role="status">正在加载工具…</div>
       </main>
     </div>
   </div>
@@ -132,6 +140,13 @@ async function mobileLogout(): Promise<void> {
   .mobile-actions {
     display: flex;
     gap: var(--tb-space-4);
+  }
+
+  .mobile-logout {
+    display: flex;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
   }
 
   .mobile-actions .el-icon {

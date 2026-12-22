@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import AccountSecurity from '@/components/AccountSecurity.vue'
+import ImportData from '@/components/ImportData.vue'
 import { useAuthStore } from '@/stores/auth'
 import { getRepository } from '@/data/repository'
 import type { ApiConfig } from '@/data/types'
@@ -126,12 +128,14 @@ async function testApi(c: ApiConfig): Promise<void> {
   }
 }
 
-async function logout(): Promise<void> {
-  await auth.signOut()
-  location.reload()
-}
-
-onMounted(loadApis)
+const summary = ref<{ knowledge_items: number; notes: number; vault_files: number; image_records: number }>()
+onMounted(async () => {
+  void loadApis()
+  try {
+    const res = await fetch('/api/import/status', {cache: 'no-store', credentials: 'same-origin', redirect: 'error'})
+    if (res.ok) summary.value = await res.json()
+  } catch { /* 加载统计失败时仍然可以使用设置 */ }
+})
 </script>
 
 <template>
@@ -139,20 +143,25 @@ onMounted(loadApis)
     <div class="tb-page-title">⚙️ 设置</div>
 
     <div class="settings-scroll">
-      <!-- 运行模式 -->
+      <!-- 数据概览 -->
       <div class="tb-card">
-        <div class="card-title">运行模式</div>
+        <div class="card-title">云端数据</div>
         <el-descriptions :column="1" border size="small">
-          <el-descriptions-item label="当前模式">
-            <el-tag type="success">☁️ 云端账号（Supabase）</el-tag>
+          <el-descriptions-item label="存储位置">
+            <el-tag type="success">ChatGPT Sites</el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="当前账号">{{ auth.user?.email || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="登录邮箱">{{ auth.user?.email }}</el-descriptions-item>
+          <el-descriptions-item v-if="summary" label="当前数据">
+            {{ summary.knowledge_items }} 个网址 · {{ summary.notes }} 条备忘录 · {{ summary.vault_files }} 个文件 · {{ summary.image_records }} 条图片历史
+          </el-descriptions-item>
           <el-descriptions-item label="数据说明">
-            知识库、宝库文件、API 密钥均存于你自己的云端账号：数据库行级安全(RLS)按用户隔离，
-            宝库文件存在私有存储桶（路径含用户 ID，只有本人可读写），换设备登录同一账号数据随行
+            记录和文件保存在 ChatGPT Sites 云端。换设备时，用同一邮箱和工具箱密码登录即可，无需登录 ChatGPT。
           </el-descriptions-item>
         </el-descriptions>
       </div>
+
+      <AccountSecurity />
+      <ImportData />
 
       <!-- AI API 密钥管理 -->
       <div class="tb-card">
@@ -160,6 +169,7 @@ onMounted(loadApis)
           <div class="card-title">AI API 密钥管理（图片生成用）</div>
           <el-button type="primary" size="small" :icon="resolveIcon('Plus')" @click="openApiAdd">新增密钥</el-button>
         </div>
+        <p class="api-tip">密钥在云端加密保存。测试连接或生成图片时，浏览器会将密钥发送给你配置的服务商，请确认接口地址可信。</p>
         <div v-loading="apiLoading">
           <div v-for="c in apiConfigs" :key="c.id" class="api-row">
             <div class="api-info">
@@ -167,10 +177,10 @@ onMounted(loadApis)
                 {{ c.name }}
                 <el-tag size="small" effect="plain">{{ c.provider }}</el-tag>
               </div>
-              <div class="api-meta tb-ellipsis">{{ c.base_url || '（默认端点）' }}{{ c.model ? ' · ' + c.model : '' }} · 密钥 ****{{ c.api_key.slice(-4) }}</div>
+              <div class="api-meta tb-ellipsis">{{ c.base_url || '（默认端点）' }}{{ c.model ? ' · ' + c.model : '' }} · {{ c.api_key ? '密钥 ****' + c.api_key.slice(-4) : '待补充密钥' }}</div>
             </div>
             <div class="api-actions">
-              <el-button size="small" plain :loading="testing" @click="testApi(c)">
+              <el-button size="small" plain :loading="testing" :disabled="!c.api_key" @click="testApi(c)">
                 <el-icon style="margin-right: 4px"><component :is="resolveIcon('Connection')" /></el-icon>
                 测试
               </el-button>
@@ -178,22 +188,13 @@ onMounted(loadApis)
               <el-button size="small" plain type="danger" @click="removeApi(c)">删除</el-button>
             </div>
           </div>
-          <el-empty v-if="!apiLoading && apiConfigs.length === 0" description="尚未配置密钥。图片工具的本地特效无需密钥；AI 风格需要在此配置。" :image-size="70" />
-        </div>
-      </div>
-
-      <!-- 账号 -->
-      <div class="tb-card">
-        <div class="card-title">账号</div>
-        <div class="account-row">
-          <span>{{ auth.user?.email }}</span>
-          <el-button plain type="danger" :icon="resolveIcon('SwitchButton')" @click="logout">退出登录</el-button>
+          <el-empty v-if="!apiLoading && apiConfigs.length === 0" description="如需使用 AI 风格，请添加密钥。本地特效可直接使用。" :image-size="70" />
         </div>
       </div>
     </div>
 
     <!-- API 密钥编辑对话框 -->
-    <el-dialog v-model="apiDialog.visible" :title="apiDialog.editingId ? '编辑密钥' : '新增密钥'" width="480px">
+    <el-dialog v-model="apiDialog.visible" :title="apiDialog.editingId ? '编辑密钥' : '新增密钥'" width="min(480px, 94vw)">
       <el-form label-position="top">
         <el-form-item label="服务商">
           <el-radio-group v-model="apiDialog.provider" @change="onProviderChange">
@@ -239,6 +240,16 @@ onMounted(loadApis)
   gap: var(--tb-space-4);
 }
 
+.settings-scroll > :deep(.tb-card) {
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-scroll :deep(.el-descriptions__label) {
+  width: 92px;
+  white-space: nowrap;
+}
+
 .card-title {
   font-size: var(--tb-font-lg);
   font-weight: 600;
@@ -250,6 +261,16 @@ onMounted(loadApis)
   align-items: center;
   justify-content: space-between;
   margin-bottom: var(--tb-space-3);
+}
+
+.card-title-row .card-title {
+  margin-bottom: 0;
+}
+
+.api-tip {
+  margin-bottom: var(--tb-space-3);
+  color: var(--tb-text-2);
+  line-height: 1.65;
 }
 
 .api-row {
@@ -289,19 +310,21 @@ onMounted(loadApis)
   flex-shrink: 0;
 }
 
-.account-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: var(--tb-text-2);
-}
-
 .provider-hint {
   font-size: var(--tb-font-xs);
   color: var(--tb-text-3);
 }
 
 @media (max-width: 768px) {
+  .settings-scroll > :deep(.tb-card) {
+    padding: var(--tb-space-4);
+  }
+
+  .card-title-row {
+    gap: var(--tb-space-2);
+    flex-wrap: wrap;
+  }
+
   .api-actions {
     width: 100%;
     justify-content: flex-end;

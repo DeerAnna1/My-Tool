@@ -7,14 +7,14 @@
  *   而是「Markdown 源码 + 双向预览」，这样 1. 2. 3. 和 • 这种列表本身就长在语法里，
  *   存进数据库也是纯文本，导出/迁移/搜索都简单。
  * - 图片/音频/视频附件不塞进正文（base64 会让一行数据膨胀到几十 MB），
- *   而是上传到 Storage 的 vault 桶 `{uid}/notes/{noteId}/` 目录，正文只留 `asset:{id}` 占位，
+ *   附件单独存入云端文件存储，正文只留 `asset:{id}` 占位，
  *   渲染前换成临时 blob URL —— 既省数据库体积，也不会因为重新加载而失效。
  * - 录音用浏览器原生 MediaRecorder，录完直接当附件上传，正文插入 <audio controls>。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getRepository } from '@/data/repository'
-import { SCHEMA_SQL } from '@/data/schema'
+import DOMPurify from 'dompurify'
 import type { Note, NoteAttachment, Tool } from '@/data/types'
 import { resolveIcon } from '@/utils/iconMap'
 import { renderMarkdown } from '@/utils/preview'
@@ -31,10 +31,7 @@ import { formatTimeFull } from '@/utils/vault'
 
 const props = defineProps<{ tool: Tool }>()
 
-/**
- * 生成符合 uuid v4 的 id：notes.id 是 uuid 列，
- * 若退化成 `id-xxx` 这种字符串，插入会被 Postgres 拒绝（22P02）。
- */
+/** 延续旧备忘录的 UUID 格式，便于导入后继续编辑。 */
 function newId(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -87,29 +84,8 @@ async function load(): Promise<void> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : '加载备忘录失败'
     ElMessage.error(msg)
-    if (needsSchema(msg)) sqlDialog.value = true
   } finally {
     loading.value = false
-  }
-}
-
-/* ---------- 数据表未初始化时的引导（notes 表是新增的，老账号需要补跑一次脚本） ---------- */
-const sqlDialog = ref(false)
-const sqlText = ref(SCHEMA_SQL)
-
-function needsSchema(msg: string): boolean {
-  return msg.includes('数据表尚未初始化') || msg.includes('初始化') || msg.includes('存储桶')
-}
-
-async function copySql(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(sqlText.value)
-    ElMessage.success('SQL 已复制，请到 Supabase → SQL Editor 执行')
-  } catch {
-    const ta = document.getElementById('note-schema-sql') as HTMLTextAreaElement | null
-    ta?.select()
-    document.execCommand('copy')
-    ElMessage.success('SQL 已复制')
   }
 }
 
@@ -126,20 +102,22 @@ function noteTitle(note: Note): string {
 
 /* ==================== 编辑状态 ==================== */
 
-/** 切换备忘录时抑制一次「内容变化 → 自动保存」，否则会白白刷新 updated_at */
-let suppressEdit = false
-
 const title = computed({
   get: () => current.value?.title ?? '',
   set: (v: string) => {
-    if (current.value) current.value.title = v
+    if (!current.value || current.value.title === v) return
+    current.value.title = v
+    markDirty()
   }
 })
 
 const content = computed({
   get: () => current.value?.content ?? '',
   set: (v: string) => {
-    if (current.value) current.value.content = v
+    if (!current.value || current.value.content === v) return
+    current.value.content = v
+    markDirty()
+    schedulePreviewRender()
   }
 })
 
@@ -147,28 +125,36 @@ const charCount = computed(() => content.value.length)
 const saveState = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
 let saveTimer: number | undefined
 
-function markDirty(): void {
-  if (suppressEdit || !current.value) return
-  saveState.value = 'idle'
-  if (saveTimer) window.clearTimeout(saveTimer)
-  saveTimer = window.setTimeout(() => {
-    void saveNow()
-  }, 900)
-}
+// 防抖保存始终绑定到实际编辑的备忘录，避免切换时误写另一条记录。
+let pendingNote: Note | null = null
 
-async function saveNow(): Promise<void> {
+function markDirty(): void {
   const note = current.value
   if (!note) return
+  if (pendingNote && pendingNote !== note) void saveNow(pendingNote)
+  pendingNote = note
+  saveState.value = 'idle'
+  if (saveTimer) window.clearTimeout(saveTimer)
+  saveTimer = window.setTimeout(() => { void saveNow(note) }, 900)
+}
+
+async function saveNow(note = current.value): Promise<void> {
+  if (!note) return
+  if (pendingNote === note) {
+    if (saveTimer) window.clearTimeout(saveTimer)
+    pendingNote = null
+  }
+  if (!notes.value.includes(note)) return
   const empty = !note.title.trim() && !note.content.trim() && note.attachments.length === 0
   if (empty) return
-  saveState.value = 'saving'
+  if (current.value === note) saveState.value = 'saving'
   try {
     const repo = await getRepository()
     note.updated_at = new Date().toISOString()
     await repo.upsertNote(note)
-    saveState.value = 'saved'
+    if (current.value === note && !pendingNote) saveState.value = 'saved'
   } catch (e) {
-    saveState.value = 'error'
+    if (current.value === note && !pendingNote) saveState.value = 'error'
     ElMessage.error(e instanceof Error ? e.message : '保存失败')
   }
 }
@@ -411,13 +397,14 @@ async function insertAsset(file: File, kind: AssetKind): Promise<void> {
     const repo = await getRepository()
     const att = await repo.uploadNoteAsset(note.id, file)
     note.attachments = [...note.attachments, att]
-    insertSnippet(assetSnippet(att, kind))
-    await saveNow()
+    const snippet = assetSnippet(att, kind)
+    if (current.value === note) insertSnippet(snippet)
+    else note.content += snippet
+    await saveNow(note)
     ElMessage.success('附件已插入')
   } catch (e) {
     const msg = e instanceof Error ? e.message : '附件上传失败'
     ElMessage.error(msg)
-    if (needsSchema(msg)) sqlDialog.value = true
   } finally {
     assetBusy.value = false
   }
@@ -544,49 +531,55 @@ let previewTimer: number | undefined
 /** asset id → 临时 blob URL（同一附件只下载一次） */
 const assetUrls = new Map<string, string>()
 
-/** 轻量白名单清洗：只去掉可执行内容，保留图片/音视频/表格等标签 */
+/** 预览保留 Markdown 表格、图片和录音。只给媒体标签恢复本站已下载的附件地址。 */
 function sanitizeHtml(html: string): string {
-  return html
-    .replace(/<\s*(script|iframe|object|embed|link|meta|base|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
-    .replace(/<\s*(script|iframe|object|embed|link|meta|base|style)\b[^>]*\/?>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*"[^"]*"/gi, '')
-    .replace(/\son[a-z]+\s*=\s*'[^']*'/gi, '')
-    .replace(/\son[a-z]+\s*=\s*[^\s>]+/gi, '')
-    .replace(/javascript:/gi, '')
+  const marked = html.replace(/\bsrc=(["'])asset:([a-z0-9-]+)\1/gi, 'src="#note-asset-$2"')
+  const clean = DOMPurify.sanitize(marked, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'option', 'template'],
+    FORBID_ATTR: ['style', 'srcset', 'autoplay', 'formaction'],
+    RETURN_DOM_FRAGMENT: true
+  })
+  const container = document.createElement('div')
+  if (!clean) return ''
+  container.append(clean)
+  for (const media of container.querySelectorAll('img, video, audio, source')) {
+    const src = media.getAttribute('src')
+    if (src?.startsWith('#note-asset-')) {
+      const url = assetUrls.get(src.slice('#note-asset-'.length))
+      if (url) media.setAttribute('src', url)
+      else media.removeAttribute('src')
+    }
+  }
+  return container.innerHTML
 }
 
 async function renderPreview(): Promise<void> {
   const note = current.value
+  const seq = ++previewSeq
+  previewLoading.value = false
   if (!note) {
     previewHtml.value = ''
     return
   }
-  const seq = ++previewSeq
-  previewLoading.value = false
-  let md = note.content
+  const md = note.content
   const ids = Array.from(new Set(Array.from(md.matchAll(/asset:([0-9a-zA-Z-]{6,})/g), (m) => m[1])))
   if (ids.length > 0) {
     previewLoading.value = true
     const repo = await getRepository()
-    const resolved = new Map<string, string>()
     for (const id of ids) {
-      const cached = assetUrls.get(id)
-      if (cached) {
-        resolved.set(id, cached)
-        continue
-      }
+      if (assetUrls.has(id)) continue
       const att = note.attachments.find((a) => a.id === id)
       if (!att) continue
       try {
         const blob = await repo.readNoteAsset(att.path)
+        if (seq !== previewSeq) return
         const url = URL.createObjectURL(new Blob([blob], { type: att.mime || blob.type }))
         assetUrls.set(id, url)
-        resolved.set(id, url)
       } catch {
         /* 附件缺失时保持原文，预览里表现为破图，不阻塞其它内容 */
       }
     }
-    for (const [id, url] of resolved) md = md.split(`asset:${id}`).join(url)
     if (seq !== previewSeq) return
     previewLoading.value = false
   }
@@ -661,20 +654,12 @@ function indentLines(dir: 1 | -1): void {
 
 /* ==================== 监听 ==================== */
 
-// 先注册切换监听：切换时先把 suppressEdit 置真，避免内容 watcher 触发多余保存
-watch(activeId, async () => {
-  suppressEdit = true
-  saveState.value = 'idle'
-  await nextTick()
+watch(activeId, () => {
+  if (pendingNote && pendingNote !== current.value) void saveNow(pendingNote)
+  const note = current.value
+  saveState.value = note && (note.title || note.content || note.attachments.length) ? 'saved' : 'idle'
+  if (previewTimer) window.clearTimeout(previewTimer)
   void renderPreview()
-  await nextTick()
-  suppressEdit = false
-})
-
-watch(title, () => markDirty())
-watch(content, () => {
-  markDirty()
-  schedulePreviewRender()
 })
 
 watch(
@@ -693,8 +678,9 @@ onBeforeUnmount(() => {
   releaseStream()
   for (const url of assetUrls.values()) URL.revokeObjectURL(url)
   assetUrls.clear()
-  // 离开页面前兜底保存一次，避免最后一个防抖窗口内的输入丢失
-  void saveNow()
+  previewSeq++
+  // 只刷新已编辑的条目。查看历史笔记后离开不应改写旧数据及时间戳。
+  if (pendingNote) void saveNow(pendingNote)
 })
 </script>
 
@@ -798,7 +784,7 @@ onBeforeUnmount(() => {
                 {{ m === 'edit' ? '编辑' : m === 'split' ? '分栏' : '预览' }}
               </button>
             </span>
-            <el-button size="small" plain :icon="resolveIcon('Check')" @click="saveNow">
+            <el-button size="small" plain :icon="resolveIcon('Check')" @click="saveNow()">
               保存
             </el-button>
           </div>
@@ -893,22 +879,6 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 数据表未初始化引导（notes 表是本次新增的） -->
-    <el-dialog v-model="sqlDialog" title="需要在 Supabase 补跑一次初始化脚本" width="680px">
-      <p class="sql-tip">
-        备忘录需要一张 <code>notes</code> 表（存正文与附件清单）。附件本体沿用已有的
-        <code>vault</code> 私有桶，不用额外建桶。请复制下面的脚本，到
-        <b>Supabase → SQL Editor</b> 执行一次（可重复执行，不会报错）：
-      </p>
-      <textarea id="note-schema-sql" class="sql-box" :value="sqlText" readonly rows="14" />
-      <p class="sql-tip sql-tip-sub">
-        脚本里同时包含建表、行级安全策略与已有的桶策略，直接整段执行即可。
-      </p>
-      <template #footer>
-        <el-button @click="sqlDialog = false">稍后再说</el-button>
-        <el-button type="primary" @click="copySql">复制 SQL</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
@@ -1393,40 +1363,6 @@ onBeforeUnmount(() => {
 
 .note-empty {
   height: 100%;
-}
-
-/* 初始化脚本引导 */
-.sql-tip {
-  margin: 0 0 var(--tb-space-3);
-  font-size: var(--tb-font-sm);
-  color: var(--tb-text-2);
-  line-height: 1.7;
-}
-
-.sql-tip-sub {
-  margin: var(--tb-space-3) 0 0;
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-}
-
-.sql-tip code {
-  background: var(--tb-bg-2);
-  padding: 1px 4px;
-  border-radius: 4px;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-}
-
-.sql-box {
-  width: 100%;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-  font-size: var(--tb-font-xs);
-  background: var(--tb-bg-2);
-  border: 1px solid var(--tb-border);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-3);
-  color: var(--tb-text-2);
-  resize: vertical;
-  line-height: 1.6;
 }
 
 /* ---------- 移动端 ---------- */

@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getRepository } from '@/data/repository'
 import type { Tool, VaultFile } from '@/data/types'
-import { SCHEMA_SQL } from '@/data/schema'
 import { resolveIcon } from '@/utils/iconMap'
 import {
   classify,
@@ -15,7 +14,7 @@ import {
   openBlobInNewTab,
   sanitizeFileName,
   validateVaultFile,
-  VAULT_QUOTA_BYTES,
+  MAX_VAULT_FILE_SIZE,
   type PreviewKind
 } from '@/utils/vault'
 import { csvToSheet, isBinarySheet, parseSheet, readText, renderMarkdown, withLineNumbers, type SheetPreview } from '@/utils/preview'
@@ -38,10 +37,6 @@ const collapsed = ref(localStorage.getItem(COLLAPSE_KEY) === '1')
 const drawerOpen = ref(false)
 
 const totalSize = computed(() => files.value.reduce((sum, f) => sum + (f.size || 0), 0))
-const usagePercent = computed(() =>
-  Math.min(100, Math.round((totalSize.value / VAULT_QUOTA_BYTES) * 100))
-)
-
 const fileInput = ref<HTMLInputElement | null>(null)
 const uploading = ref(false)
 const uploadTotal = ref(0)
@@ -53,9 +48,6 @@ const uploadPercent = computed(() =>
 const uploadFailures = ref<string[]>([])
 const dragOver = ref(false)
 let dragDepth = 0
-
-const sqlDialog = ref(false)
-const sqlText = ref(SCHEMA_SQL)
 
 /* ---------------- 上传 ---------------- */
 function pickFiles(): void {
@@ -110,14 +102,12 @@ async function handleFiles(list: FileList | File[]): Promise<void> {
         continue
       }
       try {
-        // 串行上传：Supabase 免费版对并发连接与请求速率有限制，
-        // 并行上传大批文件更容易触发 429 / 超时，串行反而更稳且进度更真实
+        // 按顺序上传，便于跟踪每个文件的进度与失败原因。
         await repo.uploadVaultFile(file)
         succeeded.push(file.name)
       } catch (e) {
         const msg = e instanceof Error ? e.message : '上传失败'
         failures.push(`${file.name}：${msg}`)
-        if (needsSchema(msg)) sqlDialog.value = true
       }
       uploadDone.value++
     }
@@ -149,15 +139,9 @@ async function load(): Promise<void> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : '加载宝库失败'
     ElMessage.error(msg)
-    if (needsSchema(msg)) sqlDialog.value = true
   } finally {
     loading.value = false
   }
-}
-
-/** 表或存储桶未初始化时，直接把初始化脚本弹给用户 */
-function needsSchema(msg: string): boolean {
-  return msg.includes('数据表尚未初始化') || msg.includes('存储桶')
 }
 
 onMounted(load)
@@ -319,7 +303,22 @@ function download(file: VaultFile): void {
 }
 
 function openExternal(file: VaultFile): void {
-  void withBlob(file, (blob) => openBlobInNewTab(new Blob([blob], { type: file.mime || blob.type })), '打开')
+  void withBlob(file, (blob) => {
+    const mime = (file.mime || blob.type).split(';')[0].trim().toLowerCase()
+    const content = blob.slice(0, blob.size, mime || 'application/octet-stream')
+    if (mime === 'text/html' || mime.endsWith('xml') || classify(file.name, mime) === 'html') {
+      // 在新窗口中也隔离用户上传的活动内容，保持与内嵌预览相同的限制。
+      const source = URL.createObjectURL(content)
+      const frame = document.createElement('iframe')
+      frame.setAttribute('sandbox', '')
+      frame.src = source
+      frame.style.cssText = 'border:0;width:100%;height:100%;position:fixed;inset:0'
+      openBlobInNewTab(new Blob(['<!doctype html><meta charset="utf-8">', frame.outerHTML], { type: 'text/html' }))
+      window.setTimeout(() => URL.revokeObjectURL(source), 60000)
+    } else {
+      openBlobInNewTab(content)
+    }
+  }, '打开')
 }
 
 async function rename(file: VaultFile): Promise<void> {
@@ -379,17 +378,6 @@ async function remove(file: VaultFile): Promise<void> {
   }
 }
 
-async function copySql(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(sqlText.value)
-    ElMessage.success('SQL 已复制，请到 Supabase → SQL Editor 执行')
-  } catch {
-    const ta = document.getElementById('vault-schema-sql') as HTMLTextAreaElement | null
-    ta?.select()
-    document.execCommand('copy')
-    ElMessage.success('SQL 已复制')
-  }
-}
 </script>
 
 <template>
@@ -529,15 +517,9 @@ async function copySql(): Promise<void> {
 
         <div v-if="!collapsed && files.length > 0" class="vault-usage">
           <div class="vault-usage-text">
-            共占用 {{ formatBytes(totalSize) }}
-            <span class="vault-usage-hint">云端存储配额 1GB</span>
+            <span>{{ files.length }} 个文件，共 {{ formatBytes(totalSize) }}</span>
+            <span>单文件上限 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}</span>
           </div>
-          <el-progress
-            :percentage="usagePercent"
-            :show-text="false"
-            :stroke-width="4"
-            class="vault-usage-bar"
-          />
         </div>
       </div>
 
@@ -670,23 +652,6 @@ async function copySql(): Promise<void> {
       <span>松开鼠标即可上传</span>
     </div>
 
-    <!-- 未初始化数据表 / 存储桶时的引导 -->
-    <el-dialog v-model="sqlDialog" title="需要先在 Supabase 初始化一次" width="680px">
-      <p class="sql-tip">
-        宝库需要两样东西：一张 <code>vault_files</code> 表（存文件信息）＋ 一个名为
-        <code>vault</code> 的私有存储桶（存文件本体）。请复制下面的脚本，到
-        <b>Supabase → SQL Editor</b> 执行一次（可重复执行，不会报错）：
-      </p>
-      <textarea id="vault-schema-sql" class="sql-box" :value="sqlText" readonly rows="14" />
-      <p class="sql-tip sql-tip-sub">
-        如果脚本执行后上传仍提示存储桶不存在，就到 <b>Storage → New bucket</b>，
-        名称填 <code>vault</code>，保持 <b>Private</b> 不要勾选 public，保存即可。
-      </p>
-      <template #footer>
-        <el-button @click="sqlDialog = false">稍后再说</el-button>
-        <el-button type="primary" @click="copySql">复制 SQL</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
@@ -937,15 +902,12 @@ async function copySql(): Promise<void> {
 }
 
 .vault-usage-text {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
+  flex-wrap: wrap;
+  font-size: var(--tb-font-sm);
+  color: var(--tb-text-2);
   display: flex;
   justify-content: space-between;
   gap: var(--tb-space-2);
-}
-
-.vault-usage-hint {
-  color: var(--tb-text-3);
 }
 
 /* ---------- 右侧预览 ---------- */
@@ -1205,40 +1167,6 @@ async function copySql(): Promise<void> {
   font-weight: 600;
   z-index: 20;
   pointer-events: none;
-}
-
-/* SQL 引导对话框 */
-.sql-tip {
-  margin: 0 0 var(--tb-space-3);
-  font-size: var(--tb-font-sm);
-  color: var(--tb-text-2);
-  line-height: 1.7;
-}
-
-.sql-tip-sub {
-  margin: var(--tb-space-3) 0 0;
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-}
-
-.sql-tip code {
-  background: var(--tb-bg-2);
-  padding: 1px 4px;
-  border-radius: 4px;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-}
-
-.sql-box {
-  width: 100%;
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-  font-size: var(--tb-font-xs);
-  background: var(--tb-bg-2);
-  border: 1px solid var(--tb-border);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-3);
-  color: var(--tb-text-2);
-  resize: vertical;
-  line-height: 1.6;
 }
 
 /* ---------- 移动端 ---------- */

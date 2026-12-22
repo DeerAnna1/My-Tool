@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { VueDraggable } from 'vue-draggable-plus'
 import { ElMessage } from 'element-plus'
+import { signOut } from '@/data/account'
 import { useAuthStore } from '@/stores/auth'
 import { useToolsStore } from '@/stores/tools'
 import { resolveIcon } from '@/utils/iconMap'
@@ -40,13 +41,6 @@ async function onDragEnd(): Promise<void> {
   }
 }
 
-async function logout(): Promise<void> {
-  await auth.signOut()
-  tools.$reset()
-  ElMessage.success('已退出登录')
-  router.push({ name: 'login' })
-}
-
 function goSettings(): void {
   router.push({ name: 'settings' })
 }
@@ -54,7 +48,7 @@ function goSettings(): void {
 
 <template>
   <aside class="sidebar" :class="{ collapsed }">
-    <div class="sidebar-head" @click="router.push(`/tool/${tools.firstToolId}`)">
+    <div class="sidebar-head" @click="tools.firstToolId && router.push(`/tool/${tools.firstToolId}`)">
       <el-icon :size="22" color="#fff"><component :is="resolveIcon('Box')" /></el-icon>
       <span v-if="!collapsed" class="sidebar-title">我的工具箱</span>
     </div>
@@ -88,14 +82,14 @@ function goSettings(): void {
     <div class="sidebar-foot">
       <div v-if="!collapsed" class="user-chip" :title="auth.user?.email">
         <el-icon :size="16"><component :is="resolveIcon('User')" /></el-icon>
-        <span class="tb-ellipsis">{{ auth.user?.email || '未登录' }}</span>
+        <span class="tb-ellipsis">{{ auth.user?.email || '工具箱账号' }}</span>
       </div>
       <div v-if="!collapsed" class="foot-actions">
         <button class="foot-btn" @click="goSettings">
           <el-icon :size="16"><component :is="resolveIcon('Setting')" /></el-icon>
           <span>设置</span>
         </button>
-        <button class="foot-btn" @click="logout">
+        <button type="button" class="foot-btn" @click="signOut()">
           <el-icon :size="16"><component :is="resolveIcon('SwitchButton')" /></el-icon>
           <span>退出</span>
         </button>
@@ -104,7 +98,7 @@ function goSettings(): void {
         <button class="foot-btn" :title="'设置'" @click="goSettings">
           <el-icon :size="16"><component :is="resolveIcon('Setting')" /></el-icon>
         </button>
-        <button class="foot-btn" :title="'退出登录'" @click="logout">
+        <button type="button" class="foot-btn" title="退出登录" @click="signOut()">
           <el-icon :size="16"><component :is="resolveIcon('SwitchButton')" /></el-icon>
         </button>
       </div>
@@ -225,6 +219,7 @@ function goSettings(): void {
 }
 
 .foot-btn {
+  text-decoration: none;
   flex: 1;
   display: flex;
   align-items: center;

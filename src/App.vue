@@ -1,23 +1,20 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
 import { useAuthStore } from '@/stores/auth'
-import { useToolsStore } from '@/stores/tools'
 
 const auth = useAuthStore()
-const tools = useToolsStore()
-
-onMounted(async () => {
-  await auth.init()
-  if (auth.isLoggedIn) {
-    await tools.load()
-  }
-})
 </script>
 
 <template>
-  <router-view />
+  <div v-if="!auth.ready" class="opening" role="status">正在打开工具箱…</div>
+  <router-view v-else />
 </template>
 
-<style>
-/* App 根组件无额外样式，全部走 token */
+<style scoped>
+.opening {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  font-size: var(--tb-font-lg);
+  color: var(--tb-text-2);
+}
 </style>
