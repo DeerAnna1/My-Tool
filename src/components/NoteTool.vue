@@ -11,23 +11,17 @@
  *   渲染前换成临时 blob URL —— 既省数据库体积，也不会因为重新加载而失效。
  * - 录音用浏览器原生 MediaRecorder，录完直接当附件上传，正文插入 <audio controls>。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, reactive } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CircleCheck, Document, Link, List, Notebook, Search } from '@element-plus/icons-vue'
+import { CircleCheck, Document, Link, List, Notebook, Search, FullScreen, ScaleToOriginal, MoreFilled, RefreshLeft, RefreshRight, Plus, ArrowDown, QuestionFilled } from '@element-plus/icons-vue'
 import { getRepository } from '@/data/repository'
 import DOMPurify from 'dompurify'
 import type { Note, NoteAttachment, Tool } from '@/data/types'
 import { resolveIcon } from '@/utils/iconMap'
 import { renderMarkdown } from '@/utils/preview'
-import {
-  continueList,
-  indentSelection,
-  markdownSummary,
-  stripLinePrefix,
-  toggleLinePrefix,
-  wrapSelection,
-  type EditResult
-} from '@/utils/markdownEdit'
+import { markdownSummary, wrapSelection, type EditResult } from '@/utils/markdownEdit'
+import { editLines, inlineFormat, smartEnter, NoteHistory, clipboardImage, insertAttachment, taskOffsets, type LineAction } from '@/utils/noteEditor'
+import NoteFind from './NoteFind.vue'
 import { formatTimeFull } from '@/utils/vault'
 
 const props = defineProps<{ tool: Tool }>()
@@ -116,48 +110,66 @@ const content = computed({
   get: () => current.value?.content ?? '',
   set: (v: string) => {
     if (!current.value || current.value.content === v) return
-    current.value.content = v
-    markDirty()
-    schedulePreviewRender()
+    const before = beforeInput ?? snapshot()
+    history.record(before, { value: v, ...currentRange() }, inputType)
+    beforeInput = undefined
+    inputType = ''
+    writeText(v)
   }
 })
 
 const charCount = computed(() => content.value.length)
-const saveState = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
+type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+const status = reactive(new Map<string, SaveState>())
+const saveState = computed(() => status.get(activeId.value) ?? 'saved')
+const inflight = new Map<string, Promise<boolean>>()
+const deleting = reactive(new Set<string>())
+const drafts = new Set<string>()
 let saveTimer: number | undefined
-
-// 防抖保存始终绑定到实际编辑的备忘录，避免切换时误写另一条记录。
 let pendingNote: Note | null = null
 
 function markDirty(): void {
   const note = current.value
-  if (!note) return
+  if (!note || deleting.has(note.id)) return
   if (pendingNote && pendingNote !== note) void saveNow(pendingNote)
   pendingNote = note
-  saveState.value = 'idle'
-  if (saveTimer) window.clearTimeout(saveTimer)
+  status.set(note.id, 'idle')
+  window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => { void saveNow(note) }, 900)
 }
 
-async function saveNow(note = current.value): Promise<void> {
-  if (!note) return
+// Send snapshots in edit order per note, even when an earlier upload is slow.
+async function saveNow(note = current.value): Promise<boolean> {
+  if (!note || !notes.value.includes(note) || deleting.has(note.id)) return false
   if (pendingNote === note) {
-    if (saveTimer) window.clearTimeout(saveTimer)
+    window.clearTimeout(saveTimer)
     pendingNote = null
   }
-  if (!notes.value.includes(note)) return
-  const empty = !note.title.trim() && !note.content.trim() && note.attachments.length === 0
-  if (empty) return
-  if (current.value === note) saveState.value = 'saving'
-  try {
-    const repo = await getRepository()
-    note.updated_at = new Date().toISOString()
-    await repo.upsertNote(note)
-    if (current.value === note && !pendingNote) saveState.value = 'saved'
-  } catch (e) {
-    if (current.value === note && !pendingNote) saveState.value = 'error'
-    ElMessage.error(e instanceof Error ? e.message : '保存失败')
+  const { id } = note
+  const previous = inflight.get(id)
+  if (drafts.has(id) && !previous && !note.title.trim() && !note.content.trim() && !note.attachments.length) return false
+  const row = { ...note, updated_at: new Date().toISOString() }
+  status.set(id, 'saving')
+  const write = (async () => {
+    if (previous) await previous
+    try {
+      const repo = await getRepository()
+      await repo.upsertNote(row)
+      drafts.delete(id)
+      note.updated_at = row.updated_at
+      return true
+    } catch (e) {
+      ElMessage.error(e instanceof Error ? e.message : '保存失败')
+      return false
+    }
+  })()
+  inflight.set(id, write)
+  const saved = await write
+  if (inflight.get(id) === write) {
+    inflight.delete(id)
+    if (pendingNote !== note) status.set(id, saved ? 'saved' : 'error')
   }
+  return saved
 }
 
 const saveStateText = computed(() => {
@@ -187,6 +199,8 @@ async function newNote(): Promise<void> {
     created_at: now,
     updated_at: now
   }
+  drafts.add(note.id)
+  status.set(note.id, 'idle')
   notes.value.unshift(note)
   activeId.value = note.id
   keyword.value = ''
@@ -205,16 +219,27 @@ async function removeNote(note: Note): Promise<void> {
     return
   }
   try {
-    const repo = await getRepository()
-    await repo.deleteNote(note.id)
+    deleting.add(note.id)
+    if (pendingNote === note) {
+      window.clearTimeout(saveTimer)
+      pendingNote = null
+    }
+    await inflight.get(note.id)
+    if (!drafts.has(note.id)) {
+      const repo = await getRepository()
+      await repo.deleteNote(note.id)
+    }
+    status.delete(note.id)
+    drafts.delete(note.id)
     notes.value = notes.value.filter((n) => n.id !== note.id)
     if (activeId.value === note.id) {
       activeId.value = filteredNotes.value[0]?.id ?? ''
     }
     ElMessage.success('已删除')
   } catch (e) {
+    status.set(note.id, 'error')
     ElMessage.error(e instanceof Error ? e.message : '删除失败')
-  }
+  } finally { deleting.delete(note.id) }
 }
 
 async function togglePin(note: Note): Promise<void> {
@@ -222,8 +247,7 @@ async function togglePin(note: Note): Promise<void> {
   // 空草稿不落库，置顶也没有意义
   if (!note.title.trim() && !note.content.trim() && note.attachments.length === 0) return
   try {
-    const repo = await getRepository()
-    await repo.upsertNote(note)
+    if (!await saveNow(note)) throw new Error('置顶操作失败')
     ElMessage.success(note.pinned ? '已置顶' : '已取消置顶')
   } catch (e) {
     note.pinned = !note.pinned
@@ -234,109 +258,154 @@ async function togglePin(note: Note): Promise<void> {
 /* ==================== 编辑器：选区与 Markdown 语法 ==================== */
 
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
+const previewRef = ref<HTMLDivElement | null>(null)
+const editor = ref<HTMLDivElement | null>(null)
+const history = reactive(new NoteHistory())
+const focusMode = ref(false)
+const showFind = ref(false)
+const finder = ref<InstanceType<typeof NoteFind>>()
+const initialQuery = ref('')
+const initialPos = ref(0)
+let beforeInput: EditResult | undefined
+let inputType = ''
+let composing: Promise<void> | undefined
+let endComposition: (() => void) | undefined
 
-function focusRange(start: number, end = start): void {
+function finishComposition() {
+  endComposition?.()
+  endComposition = undefined
+  composing = undefined
+}
+
+function beginInput(e: InputEvent | CompositionEvent) {
+  if (e instanceof InputEvent && e.isComposing) return
+  if (e.type === 'compositionstart' && !composing) {
+    composing = new Promise(resolve => { endComposition = resolve })
+  }
+  const type = e instanceof InputEvent ? e.inputType : 'composition'
+  if (type === 'historyUndo' || type === 'historyRedo') {
+    if (e.cancelable) {
+      e.preventDefault()
+      moveHistory(type === 'historyRedo')
+    }
+    return
+  }
+  beforeInput = snapshot()
+  inputType = type
+}
+
+function currentRange() {
   const ta = textareaRef.value
-  if (!ta) return
+  return { start: ta?.selectionStart ?? content.value.length, end: ta?.selectionEnd ?? content.value.length }
+}
+
+function snapshot(): EditResult {
+  return { value: content.value, ...currentRange() }
+}
+
+function focusRange(start: number, end = start, reveal = false): void {
+  const note = current.value
   nextTick(() => {
-    ta.focus()
+    const ta = textareaRef.value
+    if (!ta || current.value !== note || viewMode.value === 'preview') return
+    ta.focus({ preventScroll: true })
     ta.setSelectionRange(start, end)
+    if (!reveal || ta.scrollHeight <= ta.clientHeight) return
+    // A mirror measures wrapped lines too, including long Chinese paragraphs.
+    const mirror = document.createElement('div')
+    const style = getComputedStyle(ta)
+    Object.assign(mirror.style, {
+      position: 'fixed', visibility: 'hidden', pointerEvents: 'none', whiteSpace: 'pre-wrap',
+      top: '0', left: '0', overflowWrap: 'break-word', width: ta.clientWidth + 'px',
+      fontFamily: style.fontFamily, fontSize: style.fontSize, lineHeight: style.lineHeight,
+      padding: style.padding, tabSize: style.tabSize, boxSizing: 'border-box'
+    })
+    mirror.textContent = ta.value.slice(0, start) + '\u200b'
+    document.body.appendChild(mirror)
+    const top = mirror.clientHeight - parseFloat(style.paddingBottom) - parseFloat(style.lineHeight)
+    mirror.remove()
+    if (top < ta.scrollTop || top + parseFloat(style.lineHeight) * 2 > ta.scrollTop + ta.clientHeight) {
+      ta.scrollTop = Math.max(0, top - ta.clientHeight * 0.4)
+    }
   })
 }
 
-/** 当前选区（textarea 失焦后 selectionStart 仍保留，工具栏按钮可以安全调用） */
-function currentRange(): { start: number; end: number } {
-  const ta = textareaRef.value
-  if (!ta) {
-    const len = content.value.length
-    return { start: len, end: len }
-  }
-  return { start: ta.selectionStart, end: ta.selectionEnd }
+function writeText(v: string) {
+  if (!current.value || current.value.content === v) return
+  current.value.content = v
+  markDirty()
+  schedulePreviewRender()
 }
 
-/** 应用一次纯函数编辑结果：写回内容并恢复选区 */
-function applyEdit(edit: EditResult): void {
-  content.value = edit.value
-  focusRange(edit.start, edit.end)
+function applyEdit(edit: EditResult, reveal = true): void {
+  history.record(snapshot(), edit)
+  beforeInput = undefined
+  writeText(edit.value)
+  focusRange(edit.start, edit.end, reveal)
 }
 
-/** 选区包裹：**粗体**、*斜体*、`代码`、~~删除线~~ */
-function applyWrap(before: string, after: string, placeholder: string): void {
-  const { start, end } = currentRange()
-  applyEdit(wrapSelection(content.value, start, end, before, after, placeholder))
+function moveHistory(redo = false) {
+  const state = history.move(snapshot(), redo)
+  if (!state) return
+  beforeInput = undefined
+  writeText(state.value)
+  focusRange(state.start, state.end, true)
 }
 
-/**
- * 行级标记切换（有序列表 / 无序列表 / 任务列表 / 引用 / 标题）
- * 已在同一标记中 → 取消；否则替换成目标标记
- */
-function applyBlock(make: (i: number) => string, detect: RegExp): void {
-  const { start, end } = currentRange()
-  applyEdit(toggleLinePrefix(content.value, start, end, make, detect))
+function decorate(marker: string, label: string) {
+  applyEdit(inlineFormat(snapshot(), marker, label))
+}
+function formatLines(action: LineAction) {
+  applyEdit(editLines(snapshot(), action))
 }
 
-const olDetect = /^\s*\d+[.)]\s+/
-const ulDetect = /^\s*[-*+]\s+(?!\[[ xX]\]\s)/
-const taskDetect = /^\s*[-*+]\s+\[[ xX]\]\s+/
-const quoteDetect = /^\s*>\s?/
-const headingDetect = /^\s*#{1,6}\s+/
-
-function insertOrderedList(): void {
-  applyBlock((i) => `${i + 1}. `, olDetect)
-}
-function insertBulletList(): void {
-  applyBlock(() => '- ', ulDetect)
-}
-function insertTaskList(): void {
-  applyBlock(() => '- [ ] ', taskDetect)
-}
-function insertQuote(): void {
-  applyBlock(() => '> ', quoteDetect)
-}
-function insertHeading(level: 1 | 2 | 3): void {
-  applyBlock(() => '#'.repeat(level) + ' ', headingDetect)
-}
-function insertPlain(): void {
-  const { start, end } = currentRange()
-  applyEdit(stripLinePrefix(content.value, start, end))
-}
-
-/** 下拉菜单的命令统一入口：数字表示标题级别，'p' 表示还原正文 */
-function onHeadingCommand(cmd: number | string): void {
-  if (cmd === 1 || cmd === 2 || cmd === 3) insertHeading(cmd)
-  else insertPlain()
-}
-
-/** 在光标处插入片段 */
 function insertSnippet(text: string): void {
-  const ta = textareaRef.value
-  const val = content.value
-  if (!ta) {
-    content.value = val + text
+  const { start, end, value } = snapshot()
+  const pos = start + text.length
+  applyEdit({ value: value.slice(0, start) + text + value.slice(end), start: pos, end: pos })
+}
+
+function insertCodeBlock() {
+  const { value, start, end } = snapshot()
+  applyEdit(wrapSelection(value, start, end, '\n```\n', '\n```\n', '在此输入代码'))
+}
+
+function openFind() {
+  if (showFind.value) {
+    finder.value?.focus()
     return
   }
-  const start = ta.selectionStart
-  const end = ta.selectionEnd
-  content.value = val.slice(0, start) + text + val.slice(end)
-  focusRange(start + text.length)
+  const { start, end, value } = snapshot()
+  const selected = value.slice(start, end)
+  initialPos.value = start
+  initialQuery.value = selected.length <= 512 && !selected.includes('\n') ? selected : ''
+  if (viewMode.value === 'preview') viewMode.value = 'edit'
+  showFind.value = true
 }
 
-function insertDivider(): void {
-  insertSnippet('\n---\n\n')
+function closeFind() {
+  showFind.value = false
+  textareaRef.value?.focus({ preventScroll: true })
 }
 
-function insertCodeBlock(): void {
-  const ta = textareaRef.value
-  if (!ta) return
-  const start = ta.selectionStart
-  const end = ta.selectionEnd
-  const val = content.value
-  const selected = val.slice(start, end)
-  const body = selected || '在此输入代码'
-  insertSnippet('\n```\n' + body + '\n```\n')
+function toggleFocus() {
+  focusMode.value = !focusMode.value
+  nextTick(() => {
+    const el = viewMode.value === 'preview' ? previewRef.value : textareaRef.value
+    el?.focus({ preventScroll: true })
+  })
 }
+
+const shortcuts = [
+  ['撤销 / 重做', 'Z / Shift + Z'], ['保存', 'S'], ['查找替换', 'F'], ['下一处 / 上一处', 'G / Shift + G'],
+  ['粗体 / 斜体', 'B / I'], ['链接', 'K'], ['勾选待办', 'Enter'], ['有序 / 无序列表', 'Shift + 7 / 8']
+]
+const shortcutHelp = ref(false)
+const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
 
 async function insertLink(): Promise<void> {
+  const note = current.value
+  const { value, start, end } = snapshot()
   let url = ''
   try {
     const res = await ElMessageBox.prompt('粘贴网址（可留空，稍后补）', '插入链接', {
@@ -350,9 +419,8 @@ async function insertLink(): Promise<void> {
   }
   if (!url) url = 'https://'
   if (!/^https?:\/\//i.test(url) && !url.startsWith('mailto:')) url = 'https://' + url
-  const ta = textareaRef.value
-  const selected = ta ? content.value.slice(ta.selectionStart, ta.selectionEnd) : ''
-  applyWrap('[', `](${url})`, selected || '链接文字')
+  if (current.value !== note || content.value !== value) return
+  applyEdit(wrapSelection(value, start, end, '[', `](${url})`, '链接文字'))
 }
 
 /** 表格模板：3 列 1 行空白，表头可直接改 */
@@ -365,56 +433,80 @@ function insertTable(): void {
 type AssetKind = 'image' | 'video' | 'audio'
 
 const assetInput = ref<HTMLInputElement | null>(null)
-const pendingKind = ref<AssetKind>('image')
-const assetBusy = ref(false)
+let pickedFor: { note: Note; origin: EditResult; kind: AssetKind } | undefined
+const uploadCount = ref(0)
+const assetBusy = computed(() => uploadCount.value > 0)
+
+function pasteImage(e: ClipboardEvent) {
+  const file = clipboardImage(e.clipboardData)
+  if (!file || !current.value || e.defaultPrevented) return
+  e.preventDefault()
+  void insertAsset(file, 'image', current.value, snapshot())
+}
 
 function pickAsset(kind: AssetKind): void {
   if (!current.value) {
     ElMessage.warning('请先新建或选择一条备忘录')
     return
   }
-  pendingKind.value = kind
-  assetInput.value?.click()
+  if (!assetInput.value) return
+  pickedFor = { note: current.value, origin: snapshot(), kind }
+  assetInput.value.accept = kind + '/*'
+  assetInput.value.click()
 }
 
 function onAssetPick(e: Event): void {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (file) void insertAsset(file, pendingKind.value)
+  const target = pickedFor
+  pickedFor = undefined
+  if (file && target) void insertAsset(file, target.kind, target.note, target.origin)
 }
 
 function assetSnippet(att: NoteAttachment, kind: AssetKind): string {
-  if (kind === 'image') return `\n![${att.name}](asset:${att.id})\n`
+  if (kind === 'image') return `\n![${att.name.replace(/[\[\]<>\\\r\n]/g, '_')}](asset:${att.id})\n`
   if (kind === 'video') {
     return `\n<video controls playsinline src="asset:${att.id}" style="max-width:100%;border-radius:8px"></video>\n`
   }
   return `\n<audio controls src="asset:${att.id}" style="width:100%;max-width:420px"></audio>\n`
 }
 
-async function insertAsset(file: File, kind: AssetKind): Promise<void> {
-  const note = current.value
-  if (!note) return
-  assetBusy.value = true
+async function insertAsset(file: File, kind: AssetKind, note: Note, origin: EditResult): Promise<void> {
+  if (!notes.value.includes(note) || deleting.has(note.id)) return
+  uploadCount.value++
   try {
     const repo = await getRepository()
     const att = await repo.uploadNoteAsset(note.id, file)
-    note.attachments = [...note.attachments, att]
+    // Let the IME commit its pending text before restoring a caret or changing the body.
+    if (current.value === note && composing) await composing
+    if (!notes.value.includes(note) || deleting.has(note.id)) return
     const snippet = assetSnippet(att, kind)
-    if (current.value === note) insertSnippet(snippet)
-    else note.content += snippet
-    await saveNow(note)
-    ElMessage.success('附件已插入')
+    const active = current.value === note && !disposed
+    const before = active ? snapshot() : { ...origin, value: note.content }
+    const edit = insertAttachment(origin, before, snippet)
+    note.attachments = [...note.attachments, att]
+    if (active) {
+      if (document.activeElement === textareaRef.value) applyEdit(edit)
+      else {
+        history.record(before, edit)
+        writeText(edit.value)
+        await nextTick()
+        if (current.value === note) textareaRef.value?.setSelectionRange(edit.start, edit.end)
+      }
+    } else note.content = edit.value
+    if (await saveNow(note)) ElMessage.success(active ? '附件已插入' : '附件已保存到原备忘录')
   } catch (e) {
     const msg = e instanceof Error ? e.message : '附件上传失败'
     ElMessage.error(msg)
   } finally {
-    assetBusy.value = false
+    uploadCount.value--
   }
 }
 
 /* ==================== 录音 ==================== */
 
+let disposed = false
 const recording = ref(false)
 const recordSeconds = ref(0)
 const micBusy = ref(false)
@@ -443,7 +535,9 @@ function pickAudioMime(): string {
 }
 
 async function startRecord(): Promise<void> {
-  if (!current.value) {
+  const target = current.value
+  const origin = snapshot()
+  if (!target) {
     ElMessage.warning('请先新建或选择一条备忘录')
     return
   }
@@ -454,6 +548,10 @@ async function startRecord(): Promise<void> {
   micBusy.value = true
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    if (disposed || !notes.value.includes(target)) {
+      stream.getTracks().forEach(t => t.stop())
+      return
+    }
     recordStream = stream
     const mime = pickAudioMime()
     recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
@@ -462,7 +560,7 @@ async function startRecord(): Promise<void> {
       if (ev.data.size > 0) recordChunks.push(ev.data)
     }
     recorder.onstop = () => {
-      void finishRecord()
+      void finishRecord(target, origin)
     }
     recorder.start()
     recording.value = true
@@ -491,8 +589,7 @@ function stopRecord(): void {
   if (recorder && recorder.state !== 'inactive') recorder.stop()
 }
 
-async function finishRecord(): Promise<void> {
-  const note = current.value
+async function finishRecord(note: Note, origin: EditResult): Promise<void> {
   const mime = recorder?.mimeType || 'audio/webm'
   recording.value = false
   recorder = null
@@ -508,7 +605,7 @@ async function finishRecord(): Promise<void> {
   const pad = (n: number) => String(n).padStart(2, '0')
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
   const file = new File([blob], `录音-${stamp}.${ext}`, { type: mime })
-  await insertAsset(file, 'audio')
+  if (notes.value.includes(note)) await insertAsset(file, 'audio', note, origin)
 }
 
 function toggleRecord(): void {
@@ -523,6 +620,7 @@ const viewMode = ref<'edit' | 'split' | 'preview'>(
 )
 
 function setViewMode(mode: 'edit' | 'split' | 'preview'): void {
+  if (mode === 'preview') showFind.value = false
   viewMode.value = mode
   localStorage.setItem('note_view_mode', mode)
 }
@@ -535,12 +633,12 @@ let previewTimer: number | undefined
 const assetUrls = new Map<string, string>()
 
 /** 预览保留 Markdown 表格、图片和录音。只给媒体标签恢复本站已下载的附件地址。 */
-function sanitizeHtml(html: string): string {
+function sanitizeHtml(html: string, md: string): string {
   const marked = html.replace(/\bsrc=(["'])asset:([a-z0-9-]+)\1/gi, 'src="#note-asset-$2"')
   const clean = DOMPurify.sanitize(marked, {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'option', 'template'],
-    FORBID_ATTR: ['style', 'srcset', 'autoplay', 'formaction'],
+    FORBID_ATTR: ['style', 'srcset', 'autoplay', 'formaction', 'data-task-offset'],
     RETURN_DOM_FRAGMENT: true
   })
   const container = document.createElement('div')
@@ -554,7 +652,37 @@ function sanitizeHtml(html: string): string {
       else media.removeAttribute('src')
     }
   }
+  const boxes = Array.from(container.querySelectorAll<HTMLInputElement>('li input[type="checkbox"][disabled]'))
+  const offsets = taskOffsets(md, boxes.map(box => box.checked))
+  offsets.forEach((offset, i) => {
+    const box = boxes[i]
+    box.disabled = false
+    box.dataset.taskOffset = String(offset)
+    const label = box.parentElement?.textContent?.trim().split('\n')[0].slice(0, 60)
+    box.setAttribute('aria-label', label || '待办 ' + (i + 1))
+    box.title = '勾选或取消待办'
+    box.closest('li')?.classList.add('check-item')
+  })
   return container.innerHTML
+}
+
+let previewSource = ''
+function togglePreviewTask(event: Event) {
+  const box = event.target
+  if (!(box instanceof HTMLInputElement) || box.type !== 'checkbox' || !box.dataset.taskOffset) return
+  const i = Number(box.dataset.taskOffset)
+  const before = snapshot()
+  // 预览异步刷新。正文已经改变时不能沿用旧位置。
+  if (!current.value || composing || before.value !== previewSource || !/^[ xX]$/.test(before.value[i] ?? '')) {
+    box.checked = !box.checked
+    return
+  }
+  const value = before.value.slice(0, i) + (box.checked ? 'x' : ' ') + before.value.slice(i + 1)
+  history.record(before, { ...before, value })
+  beforeInput = undefined
+  previewSource = value
+  writeText(value)
+  nextTick(() => textareaRef.value?.setSelectionRange(before.start, before.end))
 }
 
 async function renderPreview(): Promise<void> {
@@ -588,7 +716,23 @@ async function renderPreview(): Promise<void> {
   }
   const html = await renderMarkdown(md, { breaks: true })
   if (seq !== previewSeq) return
-  previewHtml.value = sanitizeHtml(html)
+  if (md !== current.value?.content) return
+  const focused = document.activeElement
+  const offset = focused instanceof HTMLInputElement && previewRef.value?.contains(focused) ? focused.dataset.taskOffset : null
+  previewSource = md
+  const rendered = sanitizeHtml(html, md)
+  if (previewHtml.value === rendered) {
+    // 勾选后立即撤销的两次修改可能合并成一次渲染，此时只需校正浏览器本地状态。
+    previewRef.value?.querySelectorAll<HTMLInputElement>('input[data-task-offset]').forEach(box => {
+      box.checked = md[Number(box.dataset.taskOffset)]?.toLowerCase() === 'x'
+    })
+  }
+  previewHtml.value = rendered
+  if (offset) nextTick(() => {
+    if (document.activeElement === document.body && seq === previewSeq) {
+      previewRef.value?.querySelector<HTMLInputElement>('input[data-task-offset="' + offset + '"]')?.focus({ preventScroll: true })
+    }
+  })
 }
 
 function schedulePreviewRender(): void {
@@ -600,67 +744,85 @@ function schedulePreviewRender(): void {
 
 /* ==================== 键盘行为 ==================== */
 
-function onKeydown(e: KeyboardEvent): void {
-  const ta = textareaRef.value
-  if (!ta) return
-
-  if (e.metaKey || e.ctrlKey) {
-    const k = e.key.toLowerCase()
-    if (k === 'b') {
-      e.preventDefault()
-      applyWrap('**', '**', '粗体文字')
-      return
-    }
-    if (k === 'i') {
-      e.preventDefault()
-      applyWrap('*', '*', '斜体文字')
-      return
-    }
-    if (k === 'k') {
-      e.preventDefault()
-      void insertLink()
-      return
-    }
-    if (k === 's') {
-      e.preventDefault()
-      void saveNow()
-      return
-    }
-  }
-
-  if (e.key === 'Tab') {
-    e.preventDefault()
-    indentLines(e.shiftKey ? -1 : 1)
+function editorKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return
+  if (e.key === 'Escape') {
+    if (showFind.value) closeFind()
+    else if (focusMode.value) toggleFocus()
+    else if (e.target === textareaRef.value) editor.value?.focus()
     return
   }
-
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    handleListEnter(e)
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+  switch (e.key.toLowerCase()) {
+    case 's': e.preventDefault(); void saveNow(); break
+    case 'f': e.preventDefault(); openFind(); break
+    case 'g':
+      if (showFind.value) {
+        e.preventDefault()
+        finder.value?.jump(e.shiftKey ? -1 : 1)
+      }
   }
 }
 
-/** Enter 自动续写列表标记：1. → 2.；- → -；- [ ] → - [ ]。空项回车则退出列表 */
-function handleListEnter(e: KeyboardEvent): void {
-  const ta = textareaRef.value
-  if (!ta) return
-  const edit = continueList(content.value, ta.selectionStart, ta.selectionEnd)
-  if (!edit) return
-  e.preventDefault()
-  applyEdit(edit)
+let nativeEnter = false
+function onKeydown(e: KeyboardEvent) {
+  nativeEnter = e.key === 'Enter'
+  if (e.isComposing || e.keyCode === 229 || e.altKey) return
+  if (e.metaKey || e.ctrlKey) {
+    switch (e.key.toLowerCase()) {
+      case 'z': e.preventDefault(); moveHistory(e.shiftKey); return
+      case 'y': e.preventDefault(); moveHistory(true); return
+      case 'b': e.preventDefault(); decorate('**', '粗体文字'); return
+      case 'i': e.preventDefault(); decorate('*', '斜体文字'); return
+      case 'k': e.preventDefault(); void insertLink(); return
+      case 'enter': e.preventDefault(); formatLines('check'); return
+    }
+    if (e.shiftKey && (e.code === 'Digit7' || e.code === 'Digit8')) {
+      e.preventDefault()
+      formatLines(e.code === 'Digit7' ? 'ordered' : 'bullet')
+    }
+    return
+  }
+  if (e.key === 'Tab') {
+    e.preventDefault()
+    formatLines(e.shiftKey ? 'outdent' : 'indent')
+  }
+  if (e.key === 'Enter' && !e.shiftKey) {
+    const edit = smartEnter(snapshot())
+    if (edit) {
+      e.preventDefault()
+      applyEdit(edit)
+    }
+  }
 }
 
-/** Tab / Shift+Tab 调整整段缩进（列表层级） */
-function indentLines(dir: 1 | -1): void {
-  const { start, end } = currentRange()
-  applyEdit(indentSelection(content.value, start, end, dir))
+// Some mobile keyboards send only beforeinput instead of a usable Enter keydown.
+function onBeforeInput(e: InputEvent) {
+  const keyboardHandled = nativeEnter
+  nativeEnter = false
+  if (!keyboardHandled && !e.isComposing && e.cancelable && ['insertParagraph', 'insertLineBreak'].includes(e.inputType)) {
+    const edit = smartEnter(snapshot())
+    if (edit) {
+      e.preventDefault()
+      applyEdit(edit)
+      return
+    }
+  }
+  beginInput(e)
 }
 
 /* ==================== 监听 ==================== */
 
 watch(activeId, () => {
   if (pendingNote && pendingNote !== current.value) void saveNow(pendingNote)
-  const note = current.value
-  saveState.value = note && (note.title || note.content || note.attachments.length) ? 'saved' : 'idle'
+  finishComposition()
+  history.clear()
+  beforeInput = undefined
+  inputType = ''
+  showFind.value = false
+  if (!current.value) focusMode.value = false
+  previewHtml.value = ''
+  if (previewRef.value) previewRef.value.scrollTop = 0
   if (previewTimer) window.clearTimeout(previewTimer)
   void renderPreview()
 })
@@ -674,6 +836,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  disposed = true
+  finishComposition()
   if (saveTimer) window.clearTimeout(saveTimer)
   if (previewTimer) window.clearTimeout(previewTimer)
   if (recordTimer) window.clearInterval(recordTimer)
@@ -689,19 +853,19 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="note-tool tb-tool-layout">
-    <div class="note-header">
+    <div class="note-header" :inert="focusMode">
       <h1 class="tb-page-title">{{ tool.name }}</h1>
       <div class="note-header-ops">
         <el-button class="note-drawer-toggle" :icon="List" aria-label="搜索和查看备忘录列表" :aria-expanded="drawerOpen" @click="drawerOpen = true">
           列表
         </el-button>
-        <el-button type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建<span class="note-desktop">备忘录</span></el-button>
+        <el-button type="primary" :icon="resolveIcon('Plus')" :disabled="loading" @click="newNote">新建<span class="note-desktop">备忘录</span></el-button>
       </div>
     </div>
 
     <div class="note-content">
       <div v-if="drawerOpen" class="note-backdrop" @click="drawerOpen = false" />
-      <section class="note-list tb-card" :class="{ open: drawerOpen }" v-loading="loading" aria-label="备忘录列表" @keydown.esc="drawerOpen = false">
+      <section class="note-list tb-card" :inert="focusMode" :class="{ open: drawerOpen }" v-loading="loading" aria-label="备忘录列表" @keydown.esc="drawerOpen = false">
         <div class="note-list-top">
           <el-input v-model="keyword" placeholder="搜索标题或内容" aria-label="搜索备忘录" clearable :prefix-icon="Search" />
           <button type="button" class="op note-close" aria-label="收起列表" @click="drawerOpen = false">
@@ -736,11 +900,12 @@ onBeforeUnmount(() => {
             <el-button v-if="keyword.trim()" text @click="keyword = ''">清空搜索</el-button>
           </div>
         </div>
-        <el-button class="note-new-mobile" type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建备忘录</el-button>
+        <el-button class="note-new-mobile" type="primary" :icon="resolveIcon('Plus')" :disabled="loading" @click="newNote">新建备忘录</el-button>
       </section>
 
       <!-- 右侧编辑器 -->
-      <div class="note-editor tb-card">
+      <div ref="editor" class="note-editor tb-card" :class="{ 'is-focused': focusMode }"
+        tabindex="-1" @keydown="editorKeydown" :inert="deleting.has(activeId)">
         <template v-if="current">
           <div class="note-editor-bar">
             <el-input
@@ -760,74 +925,102 @@ onBeforeUnmount(() => {
                 {{ m === 'edit' ? '编辑' : m === 'split' ? '分栏' : '预览' }}
               </button>
             </span>
-            <el-button class="save-btn" plain :icon="resolveIcon('Check')" @click="saveNow()">
+            <div class="note-tools">
+              <button class="tb-btn" :aria-pressed="showFind" aria-label="查找替换" :title="'查找替换 ' + mod + '+F'" @click="showFind ? closeFind() : openFind()">
+                <el-icon><Search /></el-icon>
+              </button>
+              <button class="tb-btn" :aria-pressed="focusMode" :aria-label="focusMode ? '退出专注' : '专注模式'" :title="focusMode ? '退出专注 (Esc)' : '专注模式'" @click="toggleFocus">
+                <el-icon><ScaleToOriginal v-if="focusMode"/><FullScreen v-else/></el-icon>
+              </button>
+            </div>
+            <el-button class="save-btn" plain :icon="resolveIcon('Check')" @click="saveNow()" :disabled="saveState === 'saving'">
               保存
             </el-button>
           </div>
 
-          <!-- 工具栏 -->
+          <NoteFind v-if="showFind" ref="finder" :text="content" :selected="initialQuery" :caret="initialPos"
+            @close="closeFind" @select="(a,b) => focusRange(a,b,true)" @replace="applyEdit" />
+
           <div v-show="viewMode !== 'preview' || recording || assetBusy" class="note-toolbar" role="group" aria-label="格式和附件">
-            <el-dropdown trigger="click" @command="onHeadingCommand">
-              <button class="tb-btn tb-btn-text" title="标题">
-                H<el-icon :size="10"><component :is="resolveIcon('ArrowDown')" /></el-icon>
+            <button class="tb-btn" :disabled="!history.canUndo" :title="'撤销 ' + mod + '+Z'" aria-label="撤销" @click="moveHistory()">
+              <el-icon><RefreshLeft /></el-icon>
+            </button>
+            <button class="tb-btn" :disabled="!history.canRedo" :title="'重做 ' + mod + '+Shift+Z'" aria-label="重做" @click="moveHistory(true)">
+              <el-icon><RefreshRight /></el-icon>
+            </button>
+            <span class="tb-sep" />
+            <el-dropdown trigger="click" max-height="60vh" @command="formatLines">
+              <button class="tb-btn tb-btn-text" title="段落样式" aria-label="段落样式">
+                H<el-icon :size="10"><ArrowDown /></el-icon>
               </button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item :command="1">一级标题</el-dropdown-item>
-                  <el-dropdown-item :command="2">二级标题</el-dropdown-item>
-                  <el-dropdown-item :command="3">三级标题</el-dropdown-item>
-                  <el-dropdown-item command="p" divided>正文</el-dropdown-item>
+                  <el-dropdown-item command="plain">正文</el-dropdown-item>
+                  <el-dropdown-item command="h1">一级标题</el-dropdown-item>
+                  <el-dropdown-item command="h2">二级标题</el-dropdown-item>
+                  <el-dropdown-item command="h3">三级标题</el-dropdown-item>
+                  <el-dropdown-item command="quote" divided>引用</el-dropdown-item>
+                  <el-dropdown-item command="ordered">有序列表</el-dropdown-item>
+                  <el-dropdown-item command="bullet">无序列表</el-dropdown-item>
+                  <el-dropdown-item command="task">任务列表</el-dropdown-item>
+                  <el-dropdown-item command="indent" divided>增加缩进</el-dropdown-item>
+                  <el-dropdown-item command="outdent">减少缩进</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
-
+            <button class="tb-btn tb-bold" aria-label="粗体" :title="'粗体 ' + mod + '+B'" @click="decorate('**', '粗体文字')">B</button>
+            <button class="tb-btn tb-italic wide" aria-label="斜体" :title="'斜体 ' + mod + '+I'" @click="decorate('*', '斜体文字')">I</button>
+            <button class="tb-btn tb-strike wide" title="删除线" aria-label="删除线" @click="decorate('~~', '删除文字')">S</button>
+            <button class="tb-btn tb-code wide" title="行内代码" aria-label="行内代码" @click="decorate('`', 'code')">&lt;/&gt;</button>
+            <span class="tb-sep wide" />
+            <button class="tb-btn tb-btn-text wide" title="有序列表" aria-label="有序列表" @click="formatLines('ordered')">1.</button>
+            <button class="tb-btn wide" title="无序列表" aria-label="无序列表" @click="formatLines('bullet')"><el-icon><List /></el-icon></button>
+            <button class="tb-btn tb-task" title="任务列表" aria-label="任务列表" @click="formatLines('task')">☑</button>
+            <button class="tb-btn wide" :title="'插入链接 ' + mod + '+K'" aria-label="插入链接" @click="insertLink"><el-icon><Link /></el-icon></button>
             <span class="tb-sep" />
-
-            <button class="tb-btn tb-bold" title="粗体 Ctrl+B" @click="applyWrap('**', '**', '粗体文字')">B</button>
-            <button class="tb-btn tb-italic" title="斜体 Ctrl+I" @click="applyWrap('*', '*', '斜体文字')">I</button>
-            <button class="tb-btn tb-strike" title="删除线" @click="applyWrap('~~', '~~', '删除文字')">S</button>
-            <button class="tb-btn tb-code" title="行内代码" @click="applyWrap('`', '`', 'code')">&lt;/&gt;</button>
-            <button class="tb-btn tb-code" title="代码块" @click="insertCodeBlock">{ }</button>
-
-            <span class="tb-sep" />
-
-            <button class="tb-btn tb-btn-text" title="有序列表（1. 2. 3.）" @click="insertOrderedList">1.</button>
-            <button class="tb-btn" title="无序列表（•）" @click="insertBulletList">•</button>
-            <button class="tb-btn tb-btn-text" title="任务列表（复选框）" @click="insertTaskList">☑</button>
-            <button class="tb-btn" title="引用" @click="insertQuote">❝</button>
-            <button class="tb-btn" title="表格" @click="insertTable">▦</button>
-            <button class="tb-btn" title="分割线" @click="insertDivider">—</button>
-            <button class="tb-btn" title="插入链接 Ctrl+K" @click="insertLink"><el-icon :size="16"><Link /></el-icon></button>
-
-            <span class="tb-sep" />
-
-            <button class="tb-btn" title="插入图片" :disabled="assetBusy" @click="pickAsset('image')">
-              <el-icon :size="15"><component :is="resolveIcon('Picture')" /></el-icon>
+            <el-dropdown trigger="click" max-height="60vh">
+              <button class="tb-btn tb-btn-text" aria-label="插入内容" title="插入内容"><el-icon><Plus /></el-icon>插入</button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item :disabled="assetBusy" @click="pickAsset('image')">图片</el-dropdown-item>
+                  <el-dropdown-item :disabled="assetBusy" @click="pickAsset('video')">视频</el-dropdown-item>
+                  <el-dropdown-item :disabled="assetBusy" @click="pickAsset('audio')">音频</el-dropdown-item>
+                  <el-dropdown-item :disabled="micBusy" @click="toggleRecord">{{ recording ? '停止录音' : '开始录音' }}</el-dropdown-item>
+                  <el-dropdown-item divided @click="insertLink">链接</el-dropdown-item>
+                  <el-dropdown-item @click="insertTable">表格</el-dropdown-item>
+                  <el-dropdown-item @click="insertCodeBlock">代码块</el-dropdown-item>
+                  <el-dropdown-item @click="insertSnippet('\n---\n\n')">分割线</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <el-dropdown trigger="click" max-height="60vh">
+              <button class="tb-btn" title="更多编辑工具" aria-label="更多编辑工具"><el-icon><MoreFilled /></el-icon></button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item @click="formatLines('check')">切换待办状态</el-dropdown-item>
+                  <el-dropdown-item @click="decorate('*', '斜体文字')">斜体</el-dropdown-item>
+                  <el-dropdown-item @click="decorate('~~', '删除文字')">删除线</el-dropdown-item>
+                  <el-dropdown-item @click="decorate('`', 'code')">行内代码</el-dropdown-item>
+                  <el-dropdown-item divided :icon="QuestionFilled" @click="shortcutHelp = true">快捷键</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <button v-if="recording" class="tb-btn tb-record recording" title="停止录音" @click="toggleRecord">
+              <el-icon><component :is="resolveIcon('VideoPause')" /></el-icon>停止 {{ recordClock }}
             </button>
-            <button class="tb-btn" title="插入视频" :disabled="assetBusy" @click="pickAsset('video')">
-              <el-icon :size="15"><component :is="resolveIcon('VideoCamera')" /></el-icon>
-            </button>
-            <button class="tb-btn" title="插入音频" :disabled="assetBusy" @click="pickAsset('audio')">
-              <el-icon :size="15"><component :is="resolveIcon('Headset')" /></el-icon>
-            </button>
-
-            <span class="tb-sep" />
-
-            <button
-              class="tb-btn tb-record"
-              :class="{ recording }"
-              :title="recording ? '停止录音' : '点击开始录音'"
-              :disabled="micBusy"
-              @click="toggleRecord"
-            >
-              <el-icon :size="15">
-                <component :is="resolveIcon(recording ? 'VideoPause' : 'Microphone')" />
-              </el-icon>
-              <span>{{ recording ? `停止 ${recordClock}` : '录音' }}</span>
-            </button>
-
             <span v-if="assetBusy" class="tb-hint">附件上传中…</span>
           </div>
+
+          <el-dialog v-model="shortcutHelp" append-to-body width="410px" title="编辑快捷键">
+            <div class="shortcut-row" v-for="[label, keys] in shortcuts" :key="label">
+              <span>{{ label }}</span><kbd>{{ keys.split(' / ').map(k => mod + ' + ' + k).join(' / ') }}</kbd>
+            </div>
+            <div class="shortcut-row"><span>增加 / 减少缩进</span><kbd>Tab / Shift + Tab</kbd></div>
+            <div class="shortcut-row"><span>关闭查找或退出专注</span><kbd>Esc</kbd></div>
+            <div class="shortcut-row"><span>粘贴截图</span><kbd>{{ mod }} + V</kbd></div>
+            <p class="shortcut-note">正文中粘贴纯图片会上传至当前备忘录，单张上限 25 MB。带文字时按文本粘贴。</p>
+            <p class="shortcut-note">在预览区点击待办框可直接更新正文。列表内回车继续，空项回车退出。Shift + Enter 仅换行。正文中按 Esc 后可用 Tab 切换控件。</p>
+          </el-dialog>
 
           <input ref="assetInput" type="file" hidden @change="onAssetPick" />
 
@@ -835,19 +1028,21 @@ onBeforeUnmount(() => {
           <div class="note-body" :class="`mode-${viewMode}`">
             <textarea
               v-show="viewMode !== 'preview'"
-              ref="textareaRef"
+              ref="textareaRef" :key="activeId"
+              @beforeinput="onBeforeInput" @compositionstart="beginInput" @paste="pasteImage"
+              @compositionend="finishComposition" @blur="finishComposition"
               v-model="content"
               class="note-textarea"
               spellcheck="false"
               aria-label="备忘录正文"
               placeholder="写下此刻的想法…&#10;&#10;支持 Markdown 格式"
-              @keydown="onKeydown"
+              @keydown="onKeydown" @keyup="nativeEnter = false"
             />
             <div
               v-show="viewMode !== 'edit'"
-              class="note-preview" role="region" aria-label="内容预览"
+              ref="previewRef" class="note-preview" role="region" tabindex="0" aria-label="内容预览"
               :class="{ 'is-loading': previewLoading }"
-              v-html="previewHtml"
+              @change="togglePreviewTask" v-html="previewHtml"
             />
           </div>
           <div class="note-status">
@@ -864,7 +1059,7 @@ onBeforeUnmount(() => {
           <div class="note-paper"><el-icon :size="36"><Notebook /></el-icon></div>
           <h2>{{ notes.length ? '请选择一条备忘录' : '写下第一条备忘录' }}</h2>
           <p>支持 Markdown、图片和录音</p>
-          <el-button type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建备忘录</el-button>
+          <el-button type="primary" :icon="resolveIcon('Plus')" :disabled="loading" @click="newNote">新建备忘录</el-button>
         </div>
       </div>
     </div>
@@ -1145,7 +1340,7 @@ onBeforeUnmount(() => {
   resize: none;
   padding: 20px;
   font-family: 'SF Mono', Menlo, Consolas, 'PingFang SC', monospace;
-  font-size: var(--tb-font-md);
+  font-size: 16px;
   line-height: 1.8;
   color: var(--tb-text-1);
   background: var(--tb-bg-1);
@@ -1160,7 +1355,7 @@ onBeforeUnmount(() => {
 .note-preview {
   padding: 20px;
   overflow-y: auto;
-  font-size: var(--tb-font-md);
+  font-size: 16px;
   line-height: 1.78;
   color: var(--tb-text-1);
   word-break: break-word;
@@ -1209,9 +1404,13 @@ onBeforeUnmount(() => {
   margin: 0.25em 0;
 }
 
-.note-preview :deep(li > input[type='checkbox']) {
-  margin-right: 0.4em;
+.note-preview :deep(li.check-item) { list-style:none; }
+.note-preview :deep(input[data-task-offset]) {
+  width: 18px; height: 18px; vertical-align: middle; accent-color: #835604;
+  margin: 3px 6px 4px -1.5em; cursor: pointer;
 }
+.note-preview :deep(input[data-task-offset]:focus-visible) { outline:2px solid #aa670c; outline-offset:2px; }
+.note-preview :deep(li.check-item:has(> input:checked)) { color:var(--tb-text-3); }
 
 .note-preview :deep(a) {
   color: var(--tb-primary);
@@ -1316,7 +1515,7 @@ onBeforeUnmount(() => {
   .note-editor-bar { flex-wrap: wrap; gap: 10px; padding: 12px; }
   .note-title-input { flex-basis: 100%; }
   .note-title-input :deep(.el-input__inner) { font-size: 18px; }
-  .note-editor-bar .save-btn { margin-left: auto; padding-inline: 10px; }
+  .note-editor-bar .save-btn { margin-left: 0; padding-inline: 10px; }
   .mode-btn { padding: 8px 10px; }
   .note-body.mode-split { flex-direction: column; }
   .note-body.mode-split .note-preview { border-left: none; border-top: 1px solid var(--tb-border-light); }
@@ -1359,5 +1558,48 @@ onBeforeUnmount(() => {
   .note-editor-bar { padding: 5px 10px; gap: 5px; }
   .note-empty { justify-content: flex-start; }
   .note-paper { display: none; }
+}
+.note-editor.is-focused {
+  position: fixed;
+  inset: 0;
+  z-index: 115;
+  border: none;
+  border-radius: 0;
+  padding: env(safe-area-inset-top) max(0px, (100% - 1350px)/2) env(safe-area-inset-bottom);
+}
+.note-editor.is-focused :is(.mode-edit .note-textarea, .mode-preview .note-preview) {
+  padding-inline: max(20px, (100% - 840px)/2);
+}
+.note-tools { display:flex; margin-left:auto; }
+.note-tools .tb-btn, .note-toolbar .el-icon { font-size: 17px; }
+.note-tools [aria-pressed=true] { background:var(--tb-primary-bg); color:var(--tb-text-1); }
+.note-toolbar :deep(.el-dropdown) { flex-shrink:0; }
+.tb-task { font-size:17px; }
+.note-toolbar .tb-record { position:sticky; right:0; }
+.note-textarea, .note-preview { overscroll-behavior:contain; min-height:0; overflow:auto; }
+.note-textarea:focus-visible { box-shadow:inset 0 2px var(--tb-accent); }
+.shortcut-row { display:flex; gap:10px; align-items:center; justify-content:space-between; margin-block:9px; }
+.shortcut-row kbd { border:1px solid var(--tb-border-light); border-radius:5px; background:var(--tb-bg-2); padding:3px 6px; font-size:13px; }
+.shortcut-note { margin-top:16px; }
+@container (max-width: 655px) {
+  .note-toolbar .wide { display:none; }
+  .note-toolbar { justify-content:space-between; }
+}
+@container (max-width: 410px) {
+  .note-editor-bar { gap:6px; padding:8px; }
+  .note-toolbar .tb-sep { display:none; }
+  .note-toolbar .tb-btn { min-width:34px; }
+  .mode-btn { padding-inline:7px; }
+}
+@container (max-width: 330px) {
+  .note-tools .tb-btn { min-width:30px; }
+  .mode-btn { padding-inline:5px; }
+  .note-editor-bar .save-btn { padding-inline:6px; }
+  .note-toolbar .tb-btn { min-width:30px; }
+  .note-toolbar { gap:1px; }
+}
+@media (max-height: 540px) {
+  .find + .note-toolbar:not(:has(.recording)) { display:none; }
+  .note-editor:has(.find) .note-editor-bar { display:none; }
 }
 </style>
