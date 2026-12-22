@@ -15,7 +15,7 @@ const router = createRouter({
       path: '/',
       component: () => import('@/views/ToolboxView.vue'),
       children: [
-        { path: '', redirect: '/settings' },
+        { path: '', name: 'home', component: () => import('@/views/HomeView.vue') },
         {
           path: 'tool/:toolId',
           name: 'tool',

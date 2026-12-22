@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Lock, Message, Key } from '@element-plus/icons-vue'
+import PasswordField from '@/components/PasswordField.vue'
+import { Message } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { enter, options, recover, type AccountOptions, type EntryMode } from '@/data/account'
 
@@ -20,7 +21,7 @@ const warning = ref('')
 const notice = ref('')
 const unavailable = ref(false)
 const title = computed(() => ({
-  login: '登录工具箱', register: '创建账号', activate: '激活原账号', recover: '重设密码'
+  login: '欢迎回来', register: '创建账号', activate: '激活原账号', recover: '重设密码'
 })[mode.value])
 const submitText = computed(() => ({
   login: '登录', register: '注册并登录', activate: '激活并登录', recover: '确认重设密码'
@@ -81,50 +82,53 @@ async function submit() {
 </script>
 
 <template>
-  <main class="entry">
-    <aside class="blueprint">
-      <div class="brand"><img src="/favicon.svg" alt="" width="42" height="42" />我的工具箱</div>
-      <div class="showcase">
-        <img class="illustration" src="/toolbox.svg" alt="" />
-        <p>知识库<span/>备忘录<span/>宝库<span/>图片制作</p>
-      </div>
+  <main class="entry" :class="{ compact: mode !== 'login' }">
+    <aside class="art-panel">
+      <div class="brand"><img src="/mark.svg" alt="" width="42" height="42" />我的工具箱</div>
+      <figure class="showcase">
+        <img class="illustration" src="/toolbox-cat.webp" width="1402" height="1122" fetchpriority="high" alt="小猫从装满文具的工具箱里举起一支铅笔" />
+        <figcaption>知识库<i/>备忘录<i/>宝库<i/>图片制作</figcaption>
+      </figure>
     </aside>
     <section class="form-side">
       <form class="account-form" method="post" @submit.prevent="submit">
-        <h1>{{ title }}</h1>
-        <p v-if="mode === 'login'" class="sub">使用邮箱和工具箱密码登录。</p>
+        <h1>
+          {{ title }}
+          <svg width="37" height="36" viewBox="0 0 37 36" aria-hidden="true">
+            <path d="M5 18 9 4m5 19 14-13m-9 22 14-3" stroke="#f9b72a" stroke-width="5.6" stroke-linecap="round" fill="none"/>
+          </svg>
+        </h1>
+        <p v-if="mode === 'login'" class="sub">使用邮箱和密码登录你的工具箱</p>
         <p v-else-if="mode === 'activate' && needProof" class="sub">用原工具箱主账号验证一次，再设置新密码。原密码仅发往原 Supabase 项目。</p>
         <p v-else-if="mode === 'activate'" class="sub">已确认原账号归属。请设置独立登录邮箱和密码，保留已有数据。</p>
-        <p v-else-if="mode === 'recover'" class="sub">输入在「设置」中保存的一次性恢复码。重设后，所有设备将退出登录。</p>
+        <p v-else-if="mode === 'recover'" class="sub">请输入在「设置」中保存的一次性恢复码。重设后，所有设备将退出登录。</p>
         <p v-else class="sub">新账号拥有独立的工具箱。请使用自己的邮箱并妥善保存密码。</p>
         <div class="field">
           <label for="entry-email">{{ needProof ? '原工具箱邮箱' : '邮箱' }}</label>
           <el-input id="entry-email" name="username" v-model="email" type="email" :prefix-icon="Message" maxlength="254"
-            autocomplete="username" autocapitalize="off" placeholder="请输入邮箱" required :disabled="busy" />
+            autocomplete="username" autocapitalize="off" placeholder="请输入邮箱地址" required :disabled="busy" />
         </div>
         <div v-if="needProof" class="field">
           <label for="original">原工具箱密码</label>
-          <el-input id="original" v-model="oldPassword" type="password" show-password :prefix-icon="Lock"
-            autocomplete="current-password" placeholder="仅用于首次验证" required :disabled="busy" />
+          <PasswordField id="original" v-model="oldPassword" autocomplete="current-password" placeholder="仅用于首次验证" :disabled="busy" />
         </div>
         <div v-if="mode === 'recover'" class="field">
           <label for="recovery">一次性恢复码</label>
-          <el-input id="recovery" v-model="code" :prefix-icon="Key" autocomplete="off" maxlength="80"
-            type="password" show-password placeholder="粘贴已保存的恢复码" required :disabled="busy" />
+          <PasswordField id="recovery" v-model="code" recovery autocomplete="off" maxlength="80"
+            placeholder="粘贴已保存的恢复码" :disabled="busy" />
         </div>
         <div class="field">
           <div class="between">
             <label for="entry-password">{{ mode === 'login' ? '密码' : '新密码' }}</label>
-            <button type="button" class="text-btn" v-if="mode === 'login'" @click="switchTo('recover')" :disabled="busy">忘记密码？</button>
+            <button type="button" class="text-btn forgot" v-if="mode === 'login'" @click="switchTo('recover')" :disabled="busy">忘记密码？</button>
           </div>
-          <el-input id="entry-password" :key="mode" name="password" v-model="password" type="password" :prefix-icon="Lock"
-            show-password :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
-            :placeholder="mode === 'login' ? '请输入密码' : '12 至 128 个字符'" required :disabled="busy" />
+          <PasswordField id="entry-password" :key="mode" name="password" v-model="password"
+            :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
+            :placeholder="mode === 'login' ? '请输入密码' : '12 至 128 个字符'" :disabled="busy" />
         </div>
         <div v-if="mode !== 'login'" class="field">
           <label for="entry-repeat">确认新密码</label>
-          <el-input id="entry-repeat" v-model="repeat" type="password" show-password :prefix-icon="Lock"
-            placeholder="再次输入新密码" autocomplete="new-password" required :disabled="busy" />
+          <PasswordField id="entry-repeat" v-model="repeat" autocomplete="new-password" placeholder="再次输入新密码" :disabled="busy" />
         </div>
         <p class="error" role="alert" v-if="warning || auth.initError">{{ warning || auth.initError }}</p>
         <p class="notice" role="status" v-else-if="notice">{{ notice }}</p>
@@ -132,7 +136,7 @@ async function submit() {
         <div v-if="mode !== 'login'" class="extra"><button type="button" class="text-btn" :disabled="busy" @click="switchTo('login')">返回登录</button></div>
         <template v-else>
           <div class="extra" v-if="settings.setup">
-            <span>首次使用迁移后的工具箱？</span>
+            <span>首次登录？</span>
             <button type="button" class="text-btn" :disabled="busy" @click="switchTo('activate')">激活原账号</button>
           </div>
           <div class="extra" v-if="settings.registration">
@@ -148,40 +152,79 @@ async function submit() {
 </template>
 
 <style scoped>
-.entry { min-height:100%; display:grid; grid-template-columns: minmax(0, 1fr) minmax(460px, 1.08fr); background:var(--tb-bg-1); }
-.blueprint { position:relative; isolation:isolate; display:grid; align-items:center; background:radial-gradient(ellipse at 60% 48%, #2269ac, transparent 70%), linear-gradient(140deg,#102b50,#0f4678 68%,#103960); color:white; padding: 110px 5% 75px; }
-.blueprint::before { content:""; position:absolute; inset:0; z-index:-1; background-image:linear-gradient(#c0e0ff0c 1px,transparent 1px),linear-gradient(90deg,#c0e0ff0c 1px,transparent 1px); background-size:40px 40px; }
-.brand { display:flex; align-items:center; gap:12px; position:absolute; top:clamp(28px,5vh,58px); left:8%; font-size:22px; font-weight:650; letter-spacing:1px; }
-.brand img { background:var(--tb-primary); border-radius:11px; box-shadow:inset 0 0 0 1px #ffffff42; }
-.showcase { display:grid; place-items:center; }
-.illustration { display:block; width:100%; max-width:540px; max-height:54vh; object-fit:contain; }
-.showcase p { display:flex; align-items:center; justify-content:center; gap:1.05em; margin-top:clamp(14px,4vh,44px); font-size:clamp(14px,1.22vw,18px); font-weight:500; color:#e7f2ff; letter-spacing:1px; }
-.showcase span { height:4px; width:4px; background:#9ac8ef; border-radius:50%; }
-.form-side { padding:50px 38px; display:flex; justify-content:center; align-items:center; }
-.account-form { width:100%; max-width:380px; font-size:var(--tb-font-lg); }
-h1 { font-size:1.875rem; line-height:1.4; font-weight:650; letter-spacing:0.02em; }
-.sub { margin:10px 0 30px; color:var(--tb-text-2); line-height:1.65; }
-.field { display:grid; gap:9px; margin-top:20px; }
+.entry {
+  min-height:100%; display:grid; grid-template-columns:minmax(0, 1fr) minmax(456px, 1fr);
+  padding:clamp(16px,1.55vw,28px); background:#fffefa;
+}
+.art-panel {
+  background:var(--tb-dots) 0 0 / 19px 19px, linear-gradient(155deg,#ffedac,#ffdf81 95%);
+  border-radius:30px; position:relative; display:grid; grid-template-columns:minmax(0,1fr); place-items:center; padding:108px 5% 80px;
+}
+.brand {
+  position:absolute; top:clamp(26px,4.2vh,48px); left:7%; display:flex; align-items:center;
+  gap:10px; font-size:clamp(20px,1.65vw,25px); font-weight:750; letter-spacing:-.03em;
+}
+.showcase { width:100%; display:grid; grid-template-columns:minmax(0,1fr); justify-items:center; margin-top:5%; }
+.illustration { display:block; width: min(84%, 570px); height:auto; max-height:50vh; object-fit:contain; }
+figcaption { display:flex; align-items:center; gap:1.04em; font-weight:550; margin-top:clamp(22px,4vh,42px);
+  font-size:clamp(14px,1.25vw,18px); letter-spacing:.03em; color:#4e3b18; }
+figcaption i { background:#795817; width:4px; height:4px; border-radius:100%; }
+.form-side { padding:48px clamp(36px,6vw,112px); display:grid; grid-template-columns:minmax(0,1fr); place-items:center; }
+.account-form { width:100%; max-width:393px; min-width:0; }
+h1 { display:inline-block; position:relative; font-size:clamp(2rem,2.7vw,2.5rem); line-height:1.35; letter-spacing:-.025em; font-weight:750; }
+h1 svg { position:absolute; left:calc(100% + 6px); top:-10px; }
+.sub { margin:13px 0 38px; color:var(--tb-text-2); line-height:1.7; font-size:var(--tb-font-lg); }
+.field { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; margin-top:24px; }
 .between,.extra { display:flex; align-items:center; justify-content:space-between; }
-label { font-size:15px; font-weight:550; }
-.field :deep(.el-input__wrapper) { padding:2px 14px; border-radius:var(--tb-radius-md); }
-.field :deep(.el-input__inner) { height:44px; font-size:16px; }
-.field :deep(.el-input__inner::placeholder) { color:#747f8f; }
-.field :deep(.el-input__prefix) { font-size:18px; color:#79899c; }
-.primary { display:flex; width:100%; height:48px; margin-top:28px; border-radius:var(--tb-radius-md); font-size:16px; font-weight:600; }
-.text-btn { appearance:none; padding:0; border:none; font:inherit; font-size:14px; font-weight:550; background:none; color:var(--tb-primary); cursor:pointer; }
-.text-btn:hover { text-decoration:underline; }
-.extra { margin-top:21px; justify-content:center; gap:5px; font-size:14px; color:var(--tb-text-2); flex-wrap:wrap; }
+label { font-size:var(--tb-font-md); font-weight:600; }
+.field :deep(.el-input__wrapper) { padding:0 16px; border-radius:12px; min-height:52px; }
+.field :deep(.el-input__inner) { height:50px; font-size:16px; color:var(--tb-text-1); }
+.field :deep(.el-input__inner::placeholder) { color:#898981; font-size:15px; }
+.field :deep(.el-input__prefix) { font-size:19px; color:#78786f; }
+.field :deep(.el-input__prefix .el-input__icon) { margin-right:12px; }
+.primary { display:flex; width:100%; height:53px; margin-top:34px; border-radius:12px; font-size:17px; font-weight:600;
+  color:#fff; transition:box-shadow .16s,background .16s, transform .16s; }
+.primary:hover { box-shadow:0 6px 15px #1d170e1a; transform:translateY(-1px); }
+.primary:active { transform:translateY(0); }
+.text-btn { appearance:none; padding:0; border:none; font:inherit; font-size:14px; font-weight:600; background:none; color:var(--tb-primary); cursor:pointer; }
+.forgot { font-weight:500; margin-right:-.35em; }
+.forgot:hover { text-decoration:underline; text-underline-offset:4px; }
+.extra { margin-top:24px; justify-content:center; gap:6px; flex-wrap:wrap; color:var(--tb-text-2); font-size:14px; }
+.extra .text-btn { background:linear-gradient(transparent 62%, #ffdf79 62%); padding-inline:2px; }
+.extra .text-btn:hover { background:#ffdf79; }
 .error,.notice { margin-top:16px; font-size:14px; line-height:1.6; }
 .error { color:#ad3231; }
 .notice { color:#116b45; }
+.compact .sub { margin-bottom:24px; }
+.compact .field { margin-top:16px; gap:7px; }
+.compact .primary { margin-top:24px; }
+
+@media (max-width: 930px) {
+  figcaption { gap:.7em; }
+  .form-side { padding-inline:38px; }
+}
 @media (max-width: 800px) {
-  .entry { display:flex; flex-direction:column; }
-  .blueprint { background:none; padding:26px 24px; color:var(--tb-primary-dark); }
-  .blueprint::before, .showcase { display:none; }
-  .brand { position:static; font-size:19px; gap:10px; }
-  .brand img { height:36px; width:36px; border-radius:9px; }
-  .form-side { flex:1; padding:24px 24px max(56px,12vh); }
-  h1 { font-size:1.625rem; }
+  .entry { display:flex; flex-direction:column; padding:12px; }
+  .brand { position:static; font-size:20px; gap:8px; }
+  .brand img { height:34px; width:34px; }
+  .art-panel { border-radius:20px; min-height:clamp(118px,20svh,185px); padding:16px 6%; display:flex; justify-content:space-between; }
+  .showcase { margin:0; width:43%; }
+  .illustration { width:100%; max-height:clamp(100px,17svh,152px); }
+  figcaption { display:none; }
+  .form-side { flex:1; padding:clamp(32px,6svh,76px) clamp(14px,4.5vw,36px) max(40px,10svh); align-items:start; }
+  h1 { font-size:1.9rem; }
+  h1 svg { width:28px; height:28px; top:-7px; }
+  .sub { margin:9px 0 26px; font-size:15px; }
+  .extra { margin-top:16px; }
+  .extra .text-btn { padding-block:9px; background:linear-gradient(transparent 58%,#ffdf79 58% 77%,transparent 77%); }
+  .forgot { padding-block:8px; margin-block:-8px; }
+  .compact .art-panel { min-height:78px; height:12svh; max-height:108px; }
+  .compact .illustration { max-height:clamp(68px,11svh,98px); }
+  .compact .form-side { padding-block:24px; }
+}
+@media (max-width:355px) {
+  .brand { font-size:17px; gap:5px; }
+  .brand img { width:28px; height:28px; }
+  .art-panel { padding-inline:4%; }
 }
 </style>

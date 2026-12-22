@@ -6,7 +6,7 @@ import { extname } from 'node:path'
 
 const client = '.sites-runtime/build'
 await buildApp({build:{outDir:client, emptyOutDir:true}})
-const types = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8'}
+const types = {'.webp':'image/webp','.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8'}
 const assets={}
 for (const name of await readdir(client)) {
   const mime = types[extname(name)]

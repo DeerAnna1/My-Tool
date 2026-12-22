@@ -1,70 +1,70 @@
-/* ============================================
-   设计 Token —— 全局唯一样式来源，禁止页面硬写数值
-   主色：工具蓝 #185FA5
-   ============================================ */
 :root {
-  /* 品牌色 */
-  --tb-primary: #185fa5;
-  --tb-primary-light: #3d7fc4;
-  --tb-primary-dark: #0f4678;
-  --tb-primary-bg: #eaf2fa;
+  /* 墨色、暖白和蜂蜜黄 */
+  --tb-primary: #292822;
+  --tb-primary-light: #514e44;
+  --tb-primary-dark: #171611;
+  --tb-primary-bg: #fff3cc;
+  --tb-accent: #ffd35a;
+  --tb-paper: #fffbef;
+  --tb-dots: radial-gradient(circle, rgb(114 78 3 / 12%) 0.85px, transparent 1.1px);
+  --tb-text-1: #25241f;
+  --tb-text-2: #57564e;
+  --tb-text-3: #747368;
+  --tb-bg-1: #fff;
+  --tb-bg-2: #f8f8f4;
+  --tb-bg-sidebar: #fffefa;
+  --tb-bg-sidebar-hover: #f5f4ed;
+  --tb-bg-sidebar-active: #ffdf79;
+  --tb-border: #deddd5;
+  --tb-border-light: #eae9e2;
+  --tb-success: #217550;
+  --tb-danger: #c03d34;
+  --tb-warning: #9c610e;
+  --tb-info: #6a6a60;
 
-  /* 文本色 */
-  --tb-text-1: #1f2329;
-  --tb-text-2: #4e5769;
-  --tb-text-3: #8f959e;
-
-  /* 背景色 */
-  --tb-bg-1: #ffffff;
-  --tb-bg-2: #f5f7fa;
-  --tb-bg-sidebar: #1e2a3a;
-  --tb-bg-sidebar-hover: #2a3a50;
-  --tb-bg-sidebar-active: #185fa5;
-
-  /* 边框 */
-  --tb-border: #e4e7ed;
-  --tb-border-light: #ebeef5;
-
-  /* 功能色 */
-  --tb-success: #34c77b;
-  --tb-danger: #f56c6c;
-  --tb-warning: #e6a23c;
-  --tb-info: #909399;
-
-  /* 字号 */
-  --tb-font-xs: 12px;
-  --tb-font-sm: 13px;
-  --tb-font-md: 14px;
-  --tb-font-lg: 16px;
-  --tb-font-xl: 20px;
-  --tb-font-xxl: 28px;
-
-  /* 间距 */
+  --tb-font-xs: 0.78125rem;
+  --tb-font-sm: 0.875rem;
+  --tb-font-md: 0.9375rem;
+  --tb-font-lg: 1rem;
+  --tb-font-xl: 1.25rem;
+  --tb-font-xxl: 1.75rem;
   --tb-space-1: 4px;
   --tb-space-2: 8px;
   --tb-space-3: 12px;
   --tb-space-4: 16px;
   --tb-space-5: 24px;
   --tb-space-6: 32px;
+  --tb-radius-sm: 6px;
+  --tb-radius-md: 10px;
+  --tb-radius-lg: 16px;
+  --tb-sidebar-w: clamp(196px, 17.5vw, 244px);
+  --tb-shadow-card: 0 2px 3px rgb(52 46 21 / 2%), 0 5px 16px rgb(52 46 21 / 2%);
+  --tb-shadow-pop: 0 6px 26px rgb(52 46 21 / 12%);
 
-  /* 圆角 */
-  --tb-radius-sm: 4px;
-  --tb-radius-md: 8px;
-  --tb-radius-lg: 12px;
-
-  /* 侧边栏宽度 */
-  --tb-sidebar-w: 224px;
-
-  /* 阴影 */
-  --tb-shadow-card: 0 2px 12px rgba(31, 35, 41, 0.06);
-  --tb-shadow-pop: 0 6px 24px rgba(31, 35, 41, 0.12);
-
-  /* Element Plus 主色对齐 */
-  --el-color-primary: #185fa5;
-  --el-color-primary-light-3: #3d7fc4;
-  --el-color-primary-light-5: #6a9cd3;
-  --el-color-primary-light-7: #b4cde8;
-  --el-color-primary-light-8: #d5e4f2;
-  --el-color-primary-light-9: #eaf2fa;
-  --el-color-primary-dark-2: #0f4678;
+  --el-font-family: inherit;
+  --el-font-size-base: 14px;
+  --el-border-radius-base: 9px;
+  --el-border-radius-small: 6px;
+  --el-border-color: var(--tb-border);
+  --el-border-color-light: var(--tb-border-light);
+  --el-border-color-lighter: #eeede7;
+  --el-border-color-hover: #aaa99d;
+  --el-text-color-primary: var(--tb-text-1);
+  --el-text-color-regular: var(--tb-text-2);
+  --el-text-color-secondary: var(--tb-text-3);
+  --el-text-color-placeholder: #838277;
+  --el-fill-color-light: #f7f6f1;
+  --el-fill-color-lighter: #f9f8f4;
+  --el-bg-color-page: var(--tb-bg-2);
+  --el-color-primary: var(--tb-primary);
+  --el-color-primary-light-3: #47453f;
+  --el-color-primary-light-5: #868479;
+  --el-color-primary-light-7: #c4c0ac;
+  --el-color-primary-light-8: #e2dfd2;
+  --el-color-primary-light-9: #f5f4ee;
+  --el-color-primary-dark-2: var(--tb-primary-dark);
+  --el-color-danger: var(--tb-danger);
+  --el-color-success: var(--tb-success);
+  --el-color-warning: var(--tb-warning);
+  --el-box-shadow-light: var(--tb-shadow-pop);
 }

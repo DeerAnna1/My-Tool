@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { TopRight, FolderOpened, MoreFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getRepository } from '@/data/repository'
 import type { Tool, VaultFile } from '@/data/types'
@@ -27,6 +28,11 @@ const props = defineProps<{ tool: Tool }>()
 const files = ref<VaultFile[]>([])
 const loading = ref(false)
 const keyword = ref('')
+const sortOptions = [
+  { label: '最新上传', value: 'time' },
+  { label: '按名称', value: 'name' },
+  { label: '按大小', value: 'size' }
+] as const
 const sortBy = ref<'time' | 'name' | 'size'>('time')
 const activeId = ref('')
 
@@ -211,23 +217,23 @@ function markdownDoc(body: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><base target="_blank">
 <style>
   body { margin:0; padding:24px 28px; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
-         font-size:14px; line-height:1.75; color:#1f2329; background:#fff; }
+         font-size:16px; line-height:1.75; color:#2b2924; background:#fff; }
   h1,h2,h3,h4 { line-height:1.35; margin:1.4em 0 .6em; font-weight:600; }
-  h1 { font-size:24px; border-bottom:1px solid #ebeef5; padding-bottom:.3em; }
-  h2 { font-size:20px; border-bottom:1px solid #f2f4f7; padding-bottom:.25em; }
+  h1 { font-size:24px; border-bottom:1px solid #e9e6de; padding-bottom:.3em; }
+  h2 { font-size:20px; border-bottom:1px solid #eeece6; padding-bottom:.25em; }
   h3 { font-size:17px; } h4 { font-size:15px; }
   p,ul,ol,blockquote,table { margin:.7em 0; }
-  a { color:#185fa5; }
-  code { background:#f5f7fa; padding:.15em .4em; border-radius:4px; font-size:.92em;
+  a { color:#755510; }
+  code { background:#f7f6f1; padding:.15em .4em; border-radius:4px; font-size:.92em;
          font-family:"SF Mono",Menlo,Consolas,monospace; }
-  pre { background:#f5f7fa; padding:14px 16px; border-radius:8px; overflow:auto; }
+  pre { background:#f7f6f1; padding:14px 16px; border-radius:8px; overflow:auto; }
   pre code { background:none; padding:0; }
-  blockquote { border-left:3px solid #d9e3ef; margin-left:0; padding:.2em 0 .2em 1em; color:#4e5769; }
+  blockquote { border-left:3px solid #f2bf40; margin-left:0; padding:.2em 0 .2em 1em; color:#5c5851; }
   table { border-collapse:collapse; width:100%; }
-  th,td { border:1px solid #e4e7ed; padding:6px 10px; text-align:left; }
-  th { background:#f5f7fa; font-weight:600; }
+  th,td { border:1px solid #e7e4dc; padding:6px 10px; text-align:left; }
+  th { background:#f7f6f1; font-weight:600; }
   img { max-width:100%; }
-  hr { border:none; border-top:1px solid #ebeef5; margin:1.4em 0; }
+  hr { border:none; border-top:1px solid #e9e6de; margin:1.4em 0; }
 </style></head><body>${body}</body></html>`
 }
 
@@ -383,40 +389,30 @@ async function remove(file: VaultFile): Promise<void> {
 <template>
   <div
     class="vault-tool tb-tool-layout"
+    @keydown.esc="drawerOpen = false"
     @dragenter.prevent="onDragEnter"
     @dragover.prevent
     @dragleave.prevent="onDragLeave"
     @drop.prevent="onDrop"
   >
-    <div class="vault-header">
-      <div>
-        <div class="tb-page-title">🗄️ {{ tool.name }}</div>
-      </div>
-      <div class="vault-header-actions">
+    <div class="panel-header">
+      <h1 class="tb-page-title">{{ tool.name }}</h1>
+      <div class="panel-actions">
         <el-input
           v-model="keyword"
-          class="vault-header-search"
+          class="vault-search desktop-only"
           placeholder="搜索文件名"
+          aria-label="搜索文件名"
           clearable
-          size="small"
           :prefix-icon="resolveIcon('Search')"
         />
-        <el-select v-model="sortBy" size="small" class="vault-sort-select">
-          <el-option label="最新上传" value="time" />
-          <el-option label="按名称" value="name" />
-          <el-option label="按大小" value="size" />
+        <el-select v-model="sortBy" aria-label="文件排序" class="vault-sort desktop-only">
+          <el-option v-for="order in sortOptions" :key="order.value" :label="order.label" :value="order.value" />
         </el-select>
-        <el-button class="vault-drawer-toggle" :icon="resolveIcon('Expand')" @click="drawerOpen = true">
+        <el-button v-if="files.length" class="drawer-only" :icon="resolveIcon('Expand')" :aria-expanded="drawerOpen" aria-controls="vault-list" @click="drawerOpen = true">
           列表
         </el-button>
-        <span v-if="uploading" class="upload-status">上传中 {{ uploadDone }}/{{ uploadTotal }}</span>
-        <el-button
-          type="primary"
-          :icon="resolveIcon('Upload')"
-          :loading="uploading"
-          :disabled="uploading"
-          @click="pickFiles"
-        >
+        <el-button type="primary" :icon="resolveIcon('Upload')" :loading="uploading" :disabled="uploading" @click="pickFiles">
           上传文件
         </el-button>
         <input ref="fileInput" type="file" multiple hidden @change="onPick" />
@@ -424,7 +420,7 @@ async function remove(file: VaultFile): Promise<void> {
     </div>
 
     <!-- 批量上传：进度 + 失败明细 -->
-    <div v-if="uploading || uploadFailures.length > 0" class="vault-upload-panel">
+    <div v-if="uploading || uploadFailures.length > 0" class="vault-upload-panel" aria-live="polite">
       <div v-if="uploading" class="upload-progress">
         <span class="upload-progress-text">
           正在上传 {{ uploadDone }}/{{ uploadTotal }}（{{ uploadPercent }}%）
@@ -434,9 +430,9 @@ async function remove(file: VaultFile): Promise<void> {
       <div v-if="uploadFailures.length > 0" class="upload-failures">
         <div class="upload-failures-head">
           <span>{{ uploadFailures.length }} 个文件未能上传</span>
-          <el-icon class="op" title="关闭" @click="uploadFailures = []">
-            <component :is="resolveIcon('Close')" />
-          </el-icon>
+          <button class="op" type="button" aria-label="关闭提示" @click="uploadFailures = []">
+            <el-icon><component :is="resolveIcon('Close')" /></el-icon>
+          </button>
         </div>
         <ul class="upload-failures-list">
           <li v-for="(msg, i) in uploadFailures.slice(0, 6)" :key="i" class="tb-ellipsis">{{ msg }}</li>
@@ -445,110 +441,99 @@ async function remove(file: VaultFile): Promise<void> {
       </div>
     </div>
 
-    <div class="vault-content">
-      <!-- 移动端抽屉遮罩 -->
-      <div v-if="drawerOpen" class="vault-backdrop" @click="drawerOpen = false" />
-      <!-- 左侧文件列表 -->
-      <div class="vault-list" :class="{ collapsed, open: drawerOpen }" v-loading="loading">
-        <button v-if="collapsed" class="vault-collapse-btn" @click="toggleCollapse">
-          <el-icon :size="14"><component :is="resolveIcon('Expand')" /></el-icon>
-        </button>
-        <div v-else class="vault-list-top">
-          <button class="vault-collapse-btn" @click="toggleCollapse">
-            <el-icon :size="14"><component :is="resolveIcon('Fold')" /></el-icon>
-            <span>收起列表</span>
+    <div class="panel-content">
+      <div v-if="drawerOpen" class="drawer-backdrop drawer-only" @click="drawerOpen = false" />
+      <section id="vault-list" class="list-panel" aria-label="文件列表" :class="{ collapsed, open: drawerOpen }" v-loading="loading">
+        <div class="list-heading">
+          <h2>{{ keyword.trim() ? '搜索结果' : '全部文件' }}</h2>
+          <span class="list-count">{{ filteredFiles.length }}</span>
+          <button type="button" class="op desktop-only" :title="collapsed ? '展开列表' : '收起列表'" :aria-expanded="!collapsed" @click="toggleCollapse">
+            <el-icon><component :is="resolveIcon(collapsed ? 'Expand' : 'Fold')" /></el-icon>
           </button>
-          <span class="vault-count">{{ filteredFiles.length }} 个文件</span>
+          <button type="button" class="op drawer-only" aria-label="关闭文件列表" @click="drawerOpen = false">
+            <el-icon><component :is="resolveIcon('Close')" /></el-icon>
+          </button>
         </div>
 
-        <el-input
-          v-if="!collapsed"
-          v-model="keyword"
-          class="vault-drawer-search"
-          placeholder="搜索文件名"
-          clearable
-          size="small"
-          :prefix-icon="resolveIcon('Search')"
-        />
-
-        <div
-          v-for="f in filteredFiles"
-          :key="f.id"
-          class="vault-item"
-          :class="{ active: f.id === activeId, mini: collapsed }"
-          @click="openFile(f)"
-        >
-          <el-tooltip :content="f.name" placement="right" :disabled="!collapsed">
-            <div class="vault-item-icon">
-              <el-icon :size="18"><component :is="resolveIcon(kindIcon(classify(f.name, f.mime)))" /></el-icon>
-            </div>
-          </el-tooltip>
-          <template v-if="!collapsed">
-            <div class="vault-item-info">
-              <div class="vault-item-name tb-ellipsis">{{ f.name }}</div>
-              <div class="vault-item-meta tb-ellipsis">
-                {{ formatBytes(f.size) }} · {{ formatTime(f.created_at) }}
-              </div>
-            </div>
-            <div class="vault-item-actions" @click.stop>
-              <el-icon class="op" title="下载" @click="download(f)">
-                <component :is="resolveIcon('Download')" />
-              </el-icon>
-              <el-icon class="op" title="重命名" @click="rename(f)">
-                <component :is="resolveIcon('Edit')" />
-              </el-icon>
-              <el-icon class="op danger" title="删除" @click="remove(f)">
-                <component :is="resolveIcon('Delete')" />
-              </el-icon>
-            </div>
-          </template>
+        <div class="drawer-only vault-filters">
+          <el-input
+            v-model="keyword"
+            class="vault-search"
+            placeholder="搜索文件名"
+            aria-label="搜索文件名"
+            clearable
+            :prefix-icon="resolveIcon('Search')"
+          />
+          <el-select v-model="sortBy" aria-label="文件排序" class="vault-sort">
+            <el-option v-for="order in sortOptions" :key="order.value" :label="order.label" :value="order.value" />
+          </el-select>
         </div>
-
-        <el-empty
-          v-if="!loading && files.length === 0"
-          description="还没有文件，点击右上角上传，或直接把文件拖进来"
-          :image-size="72"
-        />
-        <el-empty
-          v-else-if="!loading && filteredFiles.length === 0"
-          description="没有匹配的文件"
-          :image-size="72"
-        />
-
-        <div v-if="!collapsed && files.length > 0" class="vault-usage">
-          <div class="vault-usage-text">
-            <span>{{ files.length }} 个文件，共 {{ formatBytes(totalSize) }}</span>
-            <span>单文件上限 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}</span>
+        <div class="entry-scroll">
+          <div
+            v-for="f in filteredFiles"
+            :key="f.id"
+            class="entry-item"
+            :class="{ active: f.id === activeId }"
+          >
+            <button type="button" class="entry-main" :title="f.name" :aria-label="f.name" :aria-pressed="f.id === activeId" @click="openFile(f)">
+              <span class="entry-icon" :data-kind="classify(f.name, f.mime)">
+                <el-icon :size="19"><component :is="resolveIcon(kindIcon(classify(f.name, f.mime)))" /></el-icon>
+              </span>
+              <span class="entry-info">
+                <span class="entry-name tb-ellipsis">{{ f.name }}</span>
+                <span class="entry-meta tb-ellipsis" :title="formatTime(f.created_at)">
+                  {{ formatBytes(f.size) }} · {{ formatTime(f.created_at).slice(0, 10) }}
+                </span>
+              </span>
+            </button>
+            <el-dropdown trigger="click" placement="bottom-end">
+              <button type="button" class="op" :aria-label="'管理文件 ' + f.name" title="管理文件">
+                <el-icon><MoreFilled /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item :icon="resolveIcon('Download')" @click="download(f)">下载</el-dropdown-item>
+                  <el-dropdown-item :icon="resolveIcon('Edit')" @click="rename(f)">重命名</el-dropdown-item>
+                  <el-dropdown-item :icon="resolveIcon('Delete')" class="danger" @click="remove(f)">删除</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+          <div v-if="!loading && !filteredFiles.length" class="list-message">
+            <template v-if="files.length">
+              <p>没有匹配的文件</p>
+              <el-button text @click="keyword = ''">清空搜索</el-button>
+            </template>
+            <p v-else>上传的文件会出现在这里</p>
           </div>
         </div>
-      </div>
+        <div class="list-footer">
+          <span>已用 {{ formatBytes(totalSize) }}</span>
+          <span>单文件上限 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}</span>
+        </div>
+      </section>
 
-      <!-- 右侧预览区 -->
-      <div class="vault-viewer">
+      <section class="viewer-panel" aria-label="文件预览">
         <template v-if="activeFile">
-          <div class="vault-viewer-bar">
-            <el-icon :size="16"><component :is="resolveIcon(kindIcon(activeKind))" /></el-icon>
-            <span class="vault-viewer-name tb-ellipsis">{{ activeFile.name }}</span>
-            <span class="vault-viewer-meta tb-ellipsis">
-              {{ kindLabel(activeKind) }} · {{ formatBytes(activeFile.size) }} · {{ formatTime(activeFile.created_at) }}
-            </span>
-            <span class="vault-bar-actions">
-              <el-tooltip content="下载">
-                <el-icon class="op" @click="download(activeFile)">
-                  <component :is="resolveIcon('Download')" />
-                </el-icon>
-              </el-tooltip>
-              <el-tooltip content="在新窗口打开">
-                <el-icon class="op" @click="openExternal(activeFile)">
-                  <component :is="resolveIcon('FullScreen')" />
-                </el-icon>
-              </el-tooltip>
-            </span>
+          <div class="preview-heading">
+            <div class="entry-info">
+              <span class="preview-name tb-ellipsis" :title="activeFile.name">{{ activeFile.name }}</span>
+              <span class="preview-meta tb-ellipsis">
+                {{ kindLabel(activeKind) }} · {{ formatBytes(activeFile.size) }} · {{ formatTime(activeFile.created_at) }}
+              </span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="op" title="下载文件" aria-label="下载文件" @click="download(activeFile)">
+                <el-icon><component :is="resolveIcon('Download')" /></el-icon>
+              </button>
+              <button type="button" class="op" title="在新窗口打开" aria-label="在新窗口打开" @click="openExternal(activeFile)">
+                <el-icon><TopRight /></el-icon>
+              </button>
+            </div>
           </div>
-
           <div class="vault-preview" v-loading="previewLoading">
             <div v-if="activeKind === 'image'" class="preview-center">
-              <img v-if="previewUrl" :src="previewUrl" alt="" class="preview-image" />
+              <img v-if="previewUrl" :src="previewUrl" :alt="activeFile.name" class="preview-image" />
             </div>
 
             <PdfPreview v-else-if="activeKind === 'pdf' && previewBlob" :blob="previewBlob" :name="activeFile?.name" />
@@ -560,6 +545,7 @@ async function remove(file: VaultFile): Promise<void> {
               :key="previewUrl"
               :src="previewUrl"
               class="preview-frame"
+              :title="activeFile.name"
               sandbox=""
             />
 
@@ -568,6 +554,7 @@ async function remove(file: VaultFile): Promise<void> {
               :key="previewHtml"
               :srcdoc="previewHtml"
               class="preview-frame"
+              :title="activeFile.name"
               sandbox=""
             />
 
@@ -624,7 +611,7 @@ async function remove(file: VaultFile): Promise<void> {
               </el-icon>
               <div class="unsupported-name tb-ellipsis">{{ activeFile.name }}</div>
               <div class="unsupported-sub">
-                该格式暂不支持在线预览，可下载后用本地应用打开
+                暂不支持预览此格式，请下载后打开。
               </div>
               <div class="unsupported-actions">
                 <el-button type="primary" :icon="resolveIcon('Download')" @click="download(activeFile)">
@@ -638,12 +625,15 @@ async function remove(file: VaultFile): Promise<void> {
           </div>
         </template>
 
-        <el-empty
-          v-else
-          description="从左侧选择文件查看，也可以把文件直接拖到这个区域上传"
-          class="vault-empty"
-        />
-      </div>
+        <div v-else-if="!loading" class="empty-view">
+          <div class="empty-symbol"><el-icon :size="40"><FolderOpened /></el-icon></div>
+          <strong>{{ files.length ? '选择文件开始预览' : '还没有文件' }}</strong>
+          <p class="desktop-only">将文件拖到这里上传，每个文件最多 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}。</p>
+          <p v-if="!files.length" class="drawer-only">可一次选择多个文件，每个文件最多 {{ formatBytes(MAX_VAULT_FILE_SIZE) }}。</p>
+          <el-button v-if="files.length" class="drawer-only" :icon="resolveIcon('Files')" @click="drawerOpen = true">浏览文件</el-button>
+          <el-button v-else :icon="resolveIcon('Upload')" type="primary" :loading="uploading" @click="pickFiles">上传文件</el-button>
+        </div>
+      </section>
     </div>
 
     <!-- 拖拽遮罩 -->
@@ -655,29 +645,65 @@ async function remove(file: VaultFile): Promise<void> {
   </div>
 </template>
 
+<style scoped src="@/styles/itemPanels.css"></style>
 <style scoped>
 .vault-tool {
   position: relative;
 }
 
-.vault-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
-}
-
-.vault-header-actions {
-  display: flex;
+.vault-filters {
+  padding: 12px 12px 4px;
   align-items: center;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
+  gap: var(--tb-space-2);
 }
 
-.upload-status {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
+.vault-search {
+  width: clamp(165px, 16vw, 240px);
+}
+
+.vault-filters .vault-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-sort {
+  width: 110px;
+}
+
+.vault-sort :deep(.el-select__wrapper),
+.vault-search :deep(.el-input__wrapper) {
+  min-height: 38px;
+}
+
+.list-footer {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.entry-icon {
+  border-color: transparent;
+  background: var(--tb-bg-2);
+}
+
+.entry-icon[data-kind="pdf"] {
+  background: #ffe8de;
+  color: #a4482c;
+}
+
+.entry-icon:is([data-kind="sheet"], [data-kind="image"]) {
+  background: #e3f0e5;
+  color: #376448;
+}
+
+.entry-icon:is([data-kind="audio"], [data-kind="video"], [data-kind="word"]) {
+  background: #eeebfc;
+  color: #624993;
+}
+
+.entry-icon[data-kind="archive"] {
+  background: var(--tb-primary-bg);
+  color: #74500b;
 }
 
 /* 批量上传面板 */
@@ -687,6 +713,7 @@ async function remove(file: VaultFile): Promise<void> {
   flex-direction: column;
   gap: var(--tb-space-2);
   background: var(--tb-bg-1);
+  border: 1px solid var(--tb-border);
   border-radius: var(--tb-radius-lg);
   box-shadow: var(--tb-shadow-card);
   padding: var(--tb-space-3) var(--tb-space-4);
@@ -699,7 +726,7 @@ async function remove(file: VaultFile): Promise<void> {
 }
 
 .upload-progress-text {
-  font-size: var(--tb-font-xs);
+  font-size: var(--tb-font-sm);
   color: var(--tb-text-2);
 }
 
@@ -713,7 +740,7 @@ async function remove(file: VaultFile): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: var(--tb-font-xs);
+  font-size: var(--tb-font-sm);
   font-weight: 600;
   color: var(--tb-danger);
 }
@@ -721,7 +748,7 @@ async function remove(file: VaultFile): Promise<void> {
 .upload-failures-list {
   margin: 0;
   padding-left: var(--tb-space-4);
-  font-size: var(--tb-font-xs);
+  font-size: var(--tb-font-sm);
   color: var(--tb-text-2);
   line-height: 1.7;
   max-height: 132px;
@@ -731,223 +758,6 @@ async function remove(file: VaultFile): Promise<void> {
 .upload-more {
   color: var(--tb-text-3);
   list-style: none;
-}
-
-.vault-content {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  gap: var(--tb-space-4);
-}
-
-/* ---------- 左侧列表 ---------- */
-.vault-list {
-  width: 288px;
-  flex-shrink: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  padding: var(--tb-space-3);
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-2);
-}
-
-.vault-list.collapsed {
-  width: 64px;
-  padding: var(--tb-space-2);
-}
-
-.vault-collapse-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--tb-space-1);
-  border: 1px dashed var(--tb-border);
-  background: transparent;
-  color: var(--tb-text-3);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-1) 0;
-  font-size: var(--tb-font-xs);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: all 0.16s;
-}
-
-.vault-collapse-btn:hover {
-  color: var(--tb-primary);
-  border-color: var(--tb-primary-light);
-  background: var(--tb-primary-bg);
-}
-
-/* 列表顶行：收起按钮 + 文件数同一行 */
-.vault-list-top {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-2);
-}
-
-.vault-list-top .vault-collapse-btn {
-  flex: 1;
-}
-
-/* 列表内搜索：仅移动端抽屉显示（桌面端搜索在页头） */
-.vault-drawer-search {
-  display: none;
-}
-
-/* 页头搜索框宽度（桌面端） */
-.vault-header-search {
-  width: 150px;
-}
-
-.vault-count {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  white-space: nowrap;
-}
-
-.vault-sort-select {
-  width: 106px;
-}
-
-.vault-item {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-3);
-  padding: var(--tb-space-2) var(--tb-space-3);
-  border-radius: var(--tb-radius-md);
-  cursor: pointer;
-  border: 1px solid transparent;
-  transition: all 0.16s;
-}
-
-.vault-item:hover {
-  background: var(--tb-bg-2);
-}
-
-.vault-item.active {
-  background: var(--tb-primary-bg);
-  border-color: var(--tb-primary-light);
-}
-
-.vault-item.mini {
-  justify-content: center;
-  padding: var(--tb-space-2) 0;
-}
-
-.vault-item-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--tb-radius-md);
-  background: var(--tb-bg-2);
-  color: var(--tb-primary);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.vault-item-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.vault-item-name {
-  font-size: var(--tb-font-md);
-  font-weight: 500;
-  color: var(--tb-text-1);
-}
-
-.vault-item-meta {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  margin-top: 2px;
-}
-
-.vault-item-actions {
-  display: flex;
-  gap: var(--tb-space-2);
-  opacity: 0;
-  transition: opacity 0.16s;
-}
-
-.vault-item:hover .vault-item-actions,
-.vault-item.active .vault-item-actions {
-  opacity: 1;
-}
-
-.op {
-  cursor: pointer;
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-lg);
-}
-
-.op:hover {
-  color: var(--tb-primary);
-}
-
-.op.danger:hover {
-  color: var(--tb-danger);
-}
-
-.vault-usage {
-  margin-top: auto;
-  padding-top: var(--tb-space-2);
-  border-top: 1px solid var(--tb-border-light);
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-1);
-}
-
-.vault-usage-text {
-  flex-wrap: wrap;
-  font-size: var(--tb-font-sm);
-  color: var(--tb-text-2);
-  display: flex;
-  justify-content: space-between;
-  gap: var(--tb-space-2);
-}
-
-/* ---------- 右侧预览 ---------- */
-.vault-viewer {
-  flex: 1;
-  min-width: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.vault-viewer-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-3);
-  padding: var(--tb-space-2) var(--tb-space-4);
-  border-bottom: 1px solid var(--tb-border-light);
-  flex-shrink: 0;
-}
-
-.vault-viewer-name {
-  font-weight: 600;
-  font-size: var(--tb-font-md);
-  max-width: 38%;
-  flex-shrink: 0;
-}
-
-.vault-viewer-meta {
-  flex: 1;
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-}
-
-.vault-bar-actions {
-  display: flex;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
 }
 
 .vault-preview {
@@ -1069,7 +879,7 @@ async function remove(file: VaultFile): Promise<void> {
 .sheet-tab.active {
   color: var(--tb-primary);
   font-weight: 600;
-  box-shadow: inset 0 -2px 0 var(--tb-primary);
+  box-shadow: inset 0 -3px 0 var(--tb-accent);
 }
 
 .sheet-table {
@@ -1112,6 +922,7 @@ async function remove(file: VaultFile): Promise<void> {
   justify-content: center;
   gap: var(--tb-space-3);
   padding: var(--tb-space-5);
+  overflow: auto;
   text-align: center;
 }
 
@@ -1127,8 +938,14 @@ async function remove(file: VaultFile): Promise<void> {
   color: var(--tb-text-3);
 }
 
+.unsupported-actions .el-button {
+  margin-left: 0;
+}
+
 .unsupported-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: var(--tb-space-3);
   margin-top: var(--tb-space-2);
 }
@@ -1146,15 +963,11 @@ async function remove(file: VaultFile): Promise<void> {
   max-width: 90%;
 }
 
-.vault-empty {
-  height: 100%;
-}
-
 /* 拖拽遮罩 */
 .vault-drop-mask {
   position: absolute;
   inset: 0;
-  background: rgba(24, 95, 165, 0.08);
+  background: rgb(255 246 204 / 92%);
   border: 2px dashed var(--tb-primary);
   border-radius: var(--tb-radius-lg);
   display: flex;
@@ -1165,110 +978,7 @@ async function remove(file: VaultFile): Promise<void> {
   color: var(--tb-primary);
   font-size: var(--tb-font-lg);
   font-weight: 600;
-  z-index: 20;
+  z-index: 120;
   pointer-events: none;
-}
-
-/* ---------- 移动端 ---------- */
-/* 桌面端隐藏抽屉按钮（遮罩用 v-if 控制渲染） */
-.vault-drawer-toggle {
-  display: none;
-}
-
-@media (max-width: 768px) {
-  .vault-content {
-    flex-direction: column;
-  }
-
-  .vault-drawer-toggle {
-    display: inline-flex;
-  }
-
-  .vault-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 40;
-  }
-
-  .vault-list,
-  .vault-list.collapsed {
-    position: fixed;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    z-index: 50;
-    width: min(78vw, 320px);
-    flex-direction: column;
-    align-items: stretch;
-    overflow-y: auto;
-    overflow-x: hidden;
-    flex-shrink: 0;
-    padding: var(--tb-space-3);
-    gap: var(--tb-space-2);
-    background: var(--tb-bg-1);
-    box-shadow: var(--tb-shadow-lg, 0 8px 32px rgba(0, 0, 0, 0.18));
-    transform: translateX(-105%);
-    transition: transform 0.24s ease;
-  }
-
-  .vault-list.open,
-  .vault-list.collapsed.open {
-    transform: translateX(0);
-  }
-
-  /* 移动端：搜索/排序/上传保留在页头（标题下方一行），不再只藏进抽屉 */
-  .vault-header-actions {
-    width: 100%;
-    gap: var(--tb-space-2);
-  }
-
-  .vault-header-actions .vault-header-search {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .vault-header-actions :deep(.el-select),
-  .vault-header-actions :deep(.el-button) {
-    flex-shrink: 0;
-  }
-
-  .vault-drawer-search {
-    display: flex;
-  }
-
-  .vault-list-top,
-  .vault-usage,
-  .vault-collapse-btn {
-    display: none;
-  }
-
-  .vault-list :deep(.el-input) {
-    width: auto;
-    flex-shrink: 0;
-  }
-
-  .vault-item,
-  .vault-item.mini {
-    flex-shrink: 0;
-    padding: var(--tb-space-3);
-    gap: var(--tb-space-2);
-  }
-
-  .vault-item-info {
-    max-width: none;
-  }
-
-  .vault-item-actions {
-    display: none;
-  }
-
-  .vault-viewer {
-    min-height: 420px;
-  }
-
-  .vault-header {
-    flex-direction: column;
-  }
 }
 </style>

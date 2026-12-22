@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
+import { Cloudy, Key } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import AccountSecurity from '@/components/AccountSecurity.vue'
 import ImportData from '@/components/ImportData.vue'
@@ -140,36 +141,34 @@ onMounted(async () => {
 
 <template>
   <div class="settings tb-tool-layout">
-    <div class="tb-page-title">⚙️ 设置</div>
+    <h1 class="tb-page-title">设置</h1>
 
     <div class="settings-scroll">
-      <!-- 数据概览 -->
-      <div class="tb-card">
-        <div class="card-title">云端数据</div>
-        <el-descriptions :column="1" border size="small">
-          <el-descriptions-item label="存储位置">
-            <el-tag type="success">ChatGPT Sites</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="登录邮箱">{{ auth.user?.email }}</el-descriptions-item>
-          <el-descriptions-item v-if="summary" label="当前数据">
-            {{ summary.knowledge_items }} 个网址 · {{ summary.notes }} 条备忘录 · {{ summary.vault_files }} 个文件 · {{ summary.image_records }} 条图片历史
-          </el-descriptions-item>
-          <el-descriptions-item label="数据说明">
-            记录和文件保存在 ChatGPT Sites 云端。换设备时，用同一邮箱和工具箱密码登录即可，无需登录 ChatGPT。
-          </el-descriptions-item>
-        </el-descriptions>
-      </div>
-
+      <section class="tb-card identity">
+        <div class="account">
+          <div class="portrait">{{ auth.user?.email?.slice(0,1).toUpperCase() }}</div>
+          <div class="account-text">
+            <h2>{{ auth.user?.email }}</h2>
+            <p><el-icon :size="17"><Cloudy /></el-icon>ChatGPT Sites 云端存储</p>
+          </div>
+        </div>
+        <dl v-if="summary" class="totals">
+          <div><dt>收藏网址</dt><dd>{{ summary.knowledge_items }}</dd></div>
+          <div><dt>备忘录</dt><dd>{{ summary.notes }}</dd></div>
+          <div><dt>宝库文件</dt><dd>{{ summary.vault_files }}</dd></div>
+          <div><dt>图片历史</dt><dd>{{ summary.image_records }}</dd></div>
+        </dl>
+      </section>
       <AccountSecurity />
       <ImportData />
 
       <!-- AI API 密钥管理 -->
       <div class="tb-card">
         <div class="card-title-row">
-          <div class="card-title">AI API 密钥管理（图片生成用）</div>
-          <el-button type="primary" size="small" :icon="resolveIcon('Plus')" @click="openApiAdd">新增密钥</el-button>
+          <h3 class="card-title"><el-icon><Key /></el-icon>图片生成密钥</h3>
+          <el-button type="primary" :icon="resolveIcon('Plus')" @click="openApiAdd">新增密钥</el-button>
         </div>
-        <p class="api-tip">密钥在云端加密保存。测试连接或生成图片时，浏览器会将密钥发送给你配置的服务商，请确认接口地址可信。</p>
+        <p class="api-tip">本地特效无需密钥。AI 密钥在云端加密保存，测试连接或生成图片时会发给你指定的服务商，请确认地址可信。</p>
         <div v-loading="apiLoading">
           <div v-for="c in apiConfigs" :key="c.id" class="api-row">
             <div class="api-info">
@@ -188,7 +187,7 @@ onMounted(async () => {
               <el-button size="small" plain type="danger" @click="removeApi(c)">删除</el-button>
             </div>
           </div>
-          <el-empty v-if="!apiLoading && apiConfigs.length === 0" description="如需使用 AI 风格，请添加密钥。本地特效可直接使用。" :image-size="70" />
+
         </div>
       </div>
     </div>
@@ -215,7 +214,7 @@ onMounted(async () => {
         <el-form-item v-if="apiDialog.provider !== 'stability'" label="模型">
           <el-input v-model="apiDialog.model" placeholder="gpt-image-1 / dall-e-2 / 其他兼容模型" />
         </el-form-item>
-        <div class="provider-hint">💡 {{ PROVIDER_PRESETS[apiDialog.provider].hint }}</div>
+        <div class="provider-hint">{{ PROVIDER_PRESETS[apiDialog.provider].hint }}</div>
       </el-form>
       <template #footer>
         <el-button @click="apiDialog.visible = false">取消</el-button>
@@ -226,51 +225,36 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.settings {
-  max-width: 860px;
-  margin: 0 auto;
-}
-
-.settings-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-4);
-}
-
-.settings-scroll > :deep(.tb-card) {
-  flex-shrink: 0;
-  overflow-wrap: anywhere;
-}
-
-.settings-scroll :deep(.el-descriptions__label) {
-  width: 92px;
-  white-space: nowrap;
-}
-
-.card-title {
-  font-size: var(--tb-font-lg);
-  font-weight: 600;
-  margin-bottom: var(--tb-space-3);
-}
-
-.card-title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: var(--tb-space-3);
-}
-
-.card-title-row .card-title {
-  margin-bottom: 0;
-}
-
-.api-tip {
-  margin-bottom: var(--tb-space-3);
-  color: var(--tb-text-2);
-  line-height: 1.65;
+.settings { max-width:900px; margin:auto; }
+.settings-scroll { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:16px; padding:1px 5px 16px 1px; }
+.settings-scroll > :deep(.tb-card) { flex-shrink:0; overflow-wrap:anywhere; }
+.settings-scroll :deep(h3) { display:flex; align-items:center; gap:9px; font-size:17px; font-weight:650; }
+.settings-scroll :deep(h3 .el-icon) { font-size:20px; }
+.settings-scroll :deep(p) { font-size:14px; color:var(--tb-text-2); line-height:1.75; }
+.identity { padding:0; overflow:hidden; }
+.account { display:flex; align-items:center; gap:16px; padding:24px;
+  background:var(--tb-dots) 0 0/19px 19px,linear-gradient(115deg,#fff1bc,#ffe593); }
+.portrait { display:grid; place-items:center; width:52px; height:52px; flex:none; background:#fffefa;
+  border:1px solid #f1d580; border-radius:50%; font-size:24px; font-weight:680; }
+.account-text h2 { font-size:19px; line-height:1.4; font-weight:650; overflow-wrap:anywhere; }
+.account-text p { display:flex; align-items:center; gap:6px; margin-top:3px; }
+.totals { display:grid; grid-template-columns:repeat(4,1fr); padding:22px 4px; }
+.totals div { text-align:center; display:flex; flex-direction:column-reverse; gap:4px; }
+.totals div+div { border-left:1px solid var(--tb-border-light); }
+dt { font-size:14px; color:var(--tb-text-2); }
+dd { font-size:24px; font-weight:650; font-variant-numeric:tabular-nums; }
+.card-title-row { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+.api-row:first-child { margin-top:12px; }
+@media (max-width:768px) {
+  .settings-scroll { padding-right:1px; gap:12px; }
+  .settings-scroll > .tb-card.identity { padding:0; }
+  .account { padding:18px 14px; gap:12px; }
+  .account h2 { font-size:16px; }
+  .portrait { width:42px; height:42px; font-size:19px; }
+  .totals { padding:16px 0; }
+  dt { font-size:12px; }
+  dd { font-size:20px; }
+  .settings-scroll :deep(h3) { font-size:16px; }
 }
 
 .api-row {

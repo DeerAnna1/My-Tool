@@ -13,6 +13,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { CircleCheck, Document, Link, List, Notebook, Search } from '@element-plus/icons-vue'
 import { getRepository } from '@/data/repository'
 import DOMPurify from 'dompurify'
 import type { Note, NoteAttachment, Tool } from '@/data/types'
@@ -174,6 +175,8 @@ const updatedText = computed(() => {
 })
 
 async function newNote(): Promise<void> {
+  drawerOpen.value = false
+  if (viewMode.value === 'preview') viewMode.value = 'edit'
   const now = new Date().toISOString()
   const note: Note = {
     id: newId(),
@@ -516,7 +519,7 @@ function toggleRecord(): void {
 /* ==================== 预览 ==================== */
 
 const viewMode = ref<'edit' | 'split' | 'preview'>(
-  (localStorage.getItem('note_view_mode') as 'edit' | 'split' | 'preview') || 'split'
+  (localStorage.getItem('note_view_mode') as 'edit' | 'split' | 'preview') || (window.matchMedia('(max-width: 768px)').matches ? 'edit' : 'split')
 )
 
 function setViewMode(mode: 'edit' | 'split' | 'preview'): void {
@@ -687,110 +690,83 @@ onBeforeUnmount(() => {
 <template>
   <div class="note-tool tb-tool-layout">
     <div class="note-header">
-      <div>
-        <div class="tb-page-title">📝 {{ tool.name }}</div>
-      </div>
+      <h1 class="tb-page-title">{{ tool.name }}</h1>
       <div class="note-header-ops">
-        <el-input
-          v-model="keyword"
-          class="note-search"
-          placeholder="搜索标题或内容"
-          clearable
-          size="small"
-          :prefix-icon="resolveIcon('Search')"
-        />
-        <el-button class="note-drawer-toggle" :icon="resolveIcon('Expand')" @click="drawerOpen = true">
+        <el-button class="note-drawer-toggle" :icon="List" aria-label="搜索和查看备忘录列表" :aria-expanded="drawerOpen" @click="drawerOpen = true">
           列表
         </el-button>
-        <el-button type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建备忘录</el-button>
+        <el-button type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建<span class="note-desktop">备忘录</span></el-button>
       </div>
     </div>
 
     <div class="note-content">
-      <!-- 移动端抽屉遮罩 -->
       <div v-if="drawerOpen" class="note-backdrop" @click="drawerOpen = false" />
-      <!-- 左侧列表 -->
-      <div class="note-list" :class="{ open: drawerOpen }" v-loading="loading">
+      <section class="note-list tb-card" :class="{ open: drawerOpen }" v-loading="loading" aria-label="备忘录列表" @keydown.esc="drawerOpen = false">
         <div class="note-list-top">
-          <el-input
-            v-model="keyword"
-            placeholder="搜索标题或内容"
-            clearable
-            size="small"
-            :prefix-icon="resolveIcon('Search')"
-          />
-          <el-button type="primary" size="small" :icon="resolveIcon('Plus')" @click="newNote">新建</el-button>
+          <el-input v-model="keyword" placeholder="搜索标题或内容" aria-label="搜索备忘录" clearable :prefix-icon="Search" />
+          <button type="button" class="op note-close" aria-label="收起列表" @click="drawerOpen = false">
+            <el-icon><component :is="resolveIcon('Close')" /></el-icon>
+          </button>
         </div>
+        <div class="note-count">{{ keyword.trim() ? '搜索结果' : '全部备忘录' }}<span>{{ filteredNotes.length }}</span></div>
         <div class="note-list-inner">
           <div
-            v-for="n in filteredNotes"
-            :key="n.id"
-            class="note-item"
-            :class="{ active: n.id === activeId }"
+            v-for="n in filteredNotes" :key="n.id"
+            class="note-item" :class="{ active: n.id === activeId }"
             @click="selectNote(n)"
           >
             <div class="note-item-head">
-              <el-icon
-                v-if="n.pinned"
-                class="note-pin"
-                :size="13"
-                title="已置顶"
-                @click.stop="togglePin(n)"
-              >
-                <component :is="resolveIcon('StarFilled')" />
-              </el-icon>
-              <span class="note-item-title tb-ellipsis">{{ noteTitle(n) }}</span>
-              <span class="note-item-ops" @click.stop>
-                <el-icon class="op" :title="n.pinned ? '取消置顶' : '置顶'" @click="togglePin(n)">
-                  <component :is="resolveIcon(n.pinned ? 'StarFilled' : 'Star')" />
-                </el-icon>
-                <el-icon class="op danger" title="删除" @click="removeNote(n)">
-                  <component :is="resolveIcon('Delete')" />
-                </el-icon>
-              </span>
+              <button type="button" class="note-item-title tb-ellipsis" :aria-current="n.id === activeId" :title="noteTitle(n)">
+                {{ noteTitle(n) }}
+              </button>
+              <button type="button" class="op" :class="{ pinned: n.pinned }" :aria-pressed="n.pinned"
+                :aria-label="n.pinned ? '取消置顶' : '置顶'" :title="n.pinned ? '取消置顶' : '置顶'" @click.stop="togglePin(n)">
+                <el-icon><component :is="resolveIcon(n.pinned ? 'StarFilled' : 'Star')" /></el-icon>
+              </button>
+              <button type="button" class="op danger" title="删除" aria-label="删除备忘录" @click.stop="removeNote(n)">
+                <el-icon><component :is="resolveIcon('Delete')" /></el-icon>
+              </button>
             </div>
             <div class="note-item-summary">{{ summary(n) }}</div>
-            <div class="note-item-time">{{ formatTimeFull(n.updated_at) }}</div>
+            <time class="note-item-time" :datetime="n.updated_at">{{ formatTimeFull(n.updated_at) }}</time>
+          </div>
+          <div v-if="!loading && !filteredNotes.length" class="note-no-results">
+            <el-icon :size="21"><Search v-if="keyword.trim()" /><Document v-else /></el-icon>
+            {{ keyword.trim() ? '没有匹配的备忘录' : '暂无备忘录' }}
+            <el-button v-if="keyword.trim()" text @click="keyword = ''">清空搜索</el-button>
           </div>
         </div>
-        <el-empty
-          v-if="!loading && filteredNotes.length === 0"
-          :description="notes.length === 0 ? '还没有备忘录，点击「新建」开始' : '没有匹配的内容'"
-          :image-size="72"
-        />
-      </div>
+        <el-button class="note-new-mobile" type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建备忘录</el-button>
+      </section>
 
       <!-- 右侧编辑器 -->
-      <div class="note-editor">
+      <div class="note-editor tb-card">
         <template v-if="current">
           <div class="note-editor-bar">
             <el-input
               v-model="title"
               class="note-title-input"
-              placeholder="标题（可留空）"
+              placeholder="无标题备忘录" aria-label="备忘录标题"
               maxlength="80"
             />
-            <span class="note-save-state" :class="{ error: saveState === 'error' }">
-              {{ saveStateText }} · {{ charCount }} 字 · 最后更新 {{ updatedText }}
-            </span>
             <span class="note-mode-group">
               <button
                 v-for="m in (['edit', 'split', 'preview'] as const)"
                 :key="m"
-                class="mode-btn"
+                class="mode-btn" type="button" :aria-pressed="viewMode === m"
                 :class="{ active: viewMode === m }"
                 @click="setViewMode(m)"
               >
                 {{ m === 'edit' ? '编辑' : m === 'split' ? '分栏' : '预览' }}
               </button>
             </span>
-            <el-button size="small" plain :icon="resolveIcon('Check')" @click="saveNow()">
+            <el-button class="save-btn" plain :icon="resolveIcon('Check')" @click="saveNow()">
               保存
             </el-button>
           </div>
 
           <!-- 工具栏 -->
-          <div class="note-toolbar">
+          <div v-show="viewMode !== 'preview' || recording || assetBusy" class="note-toolbar" role="group" aria-label="格式和附件">
             <el-dropdown trigger="click" @command="onHeadingCommand">
               <button class="tb-btn tb-btn-text" title="标题">
                 H<el-icon :size="10"><component :is="resolveIcon('ArrowDown')" /></el-icon>
@@ -811,7 +787,7 @@ onBeforeUnmount(() => {
             <button class="tb-btn tb-italic" title="斜体 Ctrl+I" @click="applyWrap('*', '*', '斜体文字')">I</button>
             <button class="tb-btn tb-strike" title="删除线" @click="applyWrap('~~', '~~', '删除文字')">S</button>
             <button class="tb-btn tb-code" title="行内代码" @click="applyWrap('`', '`', 'code')">&lt;/&gt;</button>
-            <button class="tb-btn tb-italic" title="代码块" @click="insertCodeBlock">{ }</button>
+            <button class="tb-btn tb-code" title="代码块" @click="insertCodeBlock">{ }</button>
 
             <span class="tb-sep" />
 
@@ -821,7 +797,7 @@ onBeforeUnmount(() => {
             <button class="tb-btn" title="引用" @click="insertQuote">❝</button>
             <button class="tb-btn" title="表格" @click="insertTable">▦</button>
             <button class="tb-btn" title="分割线" @click="insertDivider">—</button>
-            <button class="tb-btn" title="插入链接 Ctrl+K" @click="insertLink">🔗</button>
+            <button class="tb-btn" title="插入链接 Ctrl+K" @click="insertLink"><el-icon :size="16"><Link /></el-icon></button>
 
             <span class="tb-sep" />
 
@@ -863,19 +839,33 @@ onBeforeUnmount(() => {
               v-model="content"
               class="note-textarea"
               spellcheck="false"
-              placeholder="开始写点什么…&#10;&#10;支持 Markdown：&#10;1. 有序列表&#10;- 无序列表&#10;- [ ] 任务列表&#10;| 表格 | 也可以 |"
+              aria-label="备忘录正文"
+              placeholder="写下此刻的想法…&#10;&#10;支持 Markdown 格式"
               @keydown="onKeydown"
             />
             <div
               v-show="viewMode !== 'edit'"
-              class="note-preview"
+              class="note-preview" role="region" aria-label="内容预览"
               :class="{ 'is-loading': previewLoading }"
               v-html="previewHtml"
             />
           </div>
+          <div class="note-status">
+            <span class="note-save-state" role="status" :class="{ error: saveState === 'error' }">
+              <el-icon v-if="saveState === 'saved'"><CircleCheck /></el-icon>
+              {{ saveStateText }}
+            </span>
+            <span>{{ charCount }} 字</span>
+            <span class="updated tb-ellipsis" :title="updatedText">更新于 {{ updatedText }}</span>
+          </div>
         </template>
 
-        <el-empty v-else description="从左侧选择一条备忘录，或点击「新建」" class="note-empty" />
+        <div v-else-if="!loading" class="note-empty">
+          <div class="note-paper"><el-icon :size="36"><Notebook /></el-icon></div>
+          <h2>{{ notes.length ? '请选择一条备忘录' : '写下第一条备忘录' }}</h2>
+          <p>支持 Markdown、图片和录音</p>
+          <el-button type="primary" :icon="resolveIcon('Plus')" @click="newNote">新建备忘录</el-button>
+        </div>
       </div>
     </div>
 
@@ -883,217 +873,156 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.note-tool {
-  position: relative;
-}
-
-.note-header {
+.note-tool { position: relative; }
+.note-header, .note-header-ops, .note-list-top, .note-item-head, .note-status {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--tb-space-3);
-  flex-shrink: 0;
+  align-items: center;
+  gap: var(--tb-space-2);
 }
-
+.note-header { justify-content: space-between; flex-shrink: 0; }
+.note-header-ops :deep(.el-button + .el-button) { margin-left: 0; }
 .note-content {
   flex: 1;
   min-height: 0;
   display: flex;
   gap: var(--tb-space-4);
+  padding: 1px 2px 3px;
 }
-
-/* ---------- 左侧列表 ---------- */
-.note-list {
-  width: 288px;
-  flex-shrink: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  padding: var(--tb-space-3);
+.note-list, .note-editor {
   display: flex;
   flex-direction: column;
-  gap: var(--tb-space-2);
+  min-height: 0;
   overflow: hidden;
 }
-
-/* 桌面端搜索/新建都在页头一行，列表顶部行只在移动端抽屉里出现 */
-.note-list-top {
-  display: none;
-  align-items: center;
-  gap: var(--tb-space-2);
+.note-list {
+  width: clamp(240px, 21vw, 310px);
   flex-shrink: 0;
+  gap: 12px;
+  padding: 12px;
 }
-
-.note-list-top :deep(.el-button) {
-  flex-shrink: 0;
-  padding-inline: 10px;
-}
-
-/* 页头右侧操作区：搜索 + 列表(移动端) + 新建 */
-.note-header-ops {
+.note-list-top :deep(.el-input__wrapper) { min-height: 40px; }
+.note-count {
   display: flex;
   align-items: center;
-  gap: var(--tb-space-2);
+  gap: 8px;
+  margin: 4px 4px 0;
+  font-size: var(--tb-font-sm);
+  color: var(--tb-text-2);
+  font-weight: 550;
 }
-
-.note-search {
-  width: 208px;
-}
-
-.note-list-inner {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-2);
-}
-
+.note-count span { font-size: 13px; font-variant-numeric: tabular-nums; color: var(--tb-text-3); }
+.note-list-inner { flex: 1; min-height: 0; overflow-y: auto; }
 .note-item {
-  padding: var(--tb-space-3);
+  margin-bottom: 5px;
+  padding: 9px 12px 14px;
   border-radius: var(--tb-radius-md);
-  border: 1px solid transparent;
   cursor: pointer;
-  transition: all 0.16s;
+  transition: background-color .16s;
 }
-
-.note-item:hover {
-  background: var(--tb-bg-2);
+.note-item:hover { background: var(--tb-bg-2); }
+.note-item.active { background: var(--tb-primary-bg); }
+.note-item-head { gap: 0; margin-right: -6px; }
+.note-item-title, .op {
+  background: transparent;
+  cursor: pointer;
+  border: none;
+  border-radius: 6px;
 }
-
-.note-item.active {
-  background: var(--tb-primary-bg);
-  border-color: var(--tb-primary-light);
-}
-
-.note-item-head {
-  display: flex;
-  align-items: center;
-  gap: var(--tb-space-1);
-}
-
-.note-pin {
-  color: var(--tb-warning);
-  flex-shrink: 0;
-}
-
 .note-item-title {
   flex: 1;
   min-width: 0;
+  text-align: left;
   font-size: var(--tb-font-md);
-  font-weight: 600;
+  line-height: 1.65;
+  font-weight: 650;
   color: var(--tb-text-1);
 }
-
-.note-item-ops {
-  display: flex;
-  gap: var(--tb-space-1);
-  opacity: 0;
-  transition: opacity 0.16s;
-}
-
-.note-item:hover .note-item-ops,
-.note-item.active .note-item-ops {
-  opacity: 1;
-}
-
-.note-item-summary {
-  margin-top: var(--tb-space-1);
-  font-size: var(--tb-font-xs);
+.op {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 32px;
   color: var(--tb-text-3);
-  line-height: 1.5;
+  font-size: 17px;
+}
+.op.pinned { color: var(--tb-warning); }
+.op:hover { color: var(--tb-text-1); background: var(--tb-border-light); }
+.op.danger:hover { color: var(--tb-danger); background: var(--el-color-danger-light-9); }
+.note-item-summary {
+  margin-top: 3px;
+  font-size: var(--tb-font-sm);
+  color: var(--tb-text-2);
+  line-height: 1.6;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
 }
-
 .note-item-time {
-  margin-top: var(--tb-space-1);
+  display: block;
+  margin-top: 10px;
   font-size: var(--tb-font-xs);
   color: var(--tb-text-3);
+  font-variant-numeric: tabular-nums;
 }
-
-/* ---------- 右侧编辑器 ---------- */
-.note-editor {
-  flex: 1;
-  min-width: 0;
-  background: var(--tb-bg-1);
-  border-radius: var(--tb-radius-lg);
-  box-shadow: var(--tb-shadow-card);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
+.note-item.active .note-item-time, .note-item.active .op:not(:hover,.pinned) { color: var(--tb-text-2); }
+.note-editor { flex: 1; min-width: 0; padding: 0; container-type: inline-size; }
 .note-editor-bar {
   display: flex;
   align-items: center;
   gap: var(--tb-space-3);
-  padding: var(--tb-space-2) var(--tb-space-3);
+  padding: 16px 20px;
   border-bottom: 1px solid var(--tb-border-light);
   flex-shrink: 0;
 }
-
-.note-title-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.note-title-input :deep(.el-input__wrapper) {
-  box-shadow: none;
-  padding-left: 0;
-}
-
-.note-title-input :deep(.el-input__inner) {
-  font-size: var(--tb-font-lg);
-  font-weight: 600;
-}
-
-.note-save-state {
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  white-space: nowrap;
-}
-
-.note-save-state.error {
-  color: var(--tb-danger);
-}
-
+.note-title-input { flex: 1; min-width: 0; }
+.note-title-input :deep(.el-input__wrapper) { box-shadow: none; padding: 0; border-radius: 0; }
+.note-title-input :deep(.el-input__wrapper.is-focus) { box-shadow: inset 0 -2px var(--tb-accent); }
+.note-title-input :deep(.el-input__inner) { color: var(--tb-text-1); font-size: 20px; font-weight: 650; }
 .note-mode-group {
   display: flex;
-  border: 1px solid var(--tb-border);
+  background: var(--tb-bg-2);
+  padding: 3px;
   border-radius: var(--tb-radius-md);
-  overflow: hidden;
   flex-shrink: 0;
 }
-
 .mode-btn {
-  border: none;
+  border: 0;
+  border-radius: 7px;
   background: transparent;
   color: var(--tb-text-2);
-  font-size: var(--tb-font-xs);
-  padding: var(--tb-space-1) var(--tb-space-2);
+  font-size: 14px;
+  padding: 7px 12px;
   cursor: pointer;
-  transition: all 0.16s;
+  transition: background-color .16s;
 }
-
-.mode-btn:hover {
-  background: var(--tb-bg-2);
+.mode-btn:hover { background: var(--tb-border-light); }
+.mode-btn.active { color: var(--tb-primary-dark); background: var(--tb-accent); font-weight: 600; }
+.note-status {
+  padding: 10px 18px;
+  gap: 16px;
+  color: var(--tb-text-3);
+  font-size: var(--tb-font-xs);
+  line-height: 1.5;
+  border-top: 1px solid var(--tb-border-light);
+  flex-shrink: 0;
 }
-
-.mode-btn.active {
-  background: var(--tb-primary);
-  color: #fff;
-}
+.note-save-state { display: flex; align-items: center; gap: 5px; flex: none; }
+.note-save-state .el-icon { font-size: 15px; color: var(--tb-success); }
+.note-save-state.error { color: var(--tb-danger); }
+.note-status .updated { margin-left: auto; }
 
 /* 工具栏 */
 .note-toolbar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: var(--tb-space-1);
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  white-space: nowrap;
   padding: var(--tb-space-2) var(--tb-space-3);
   border-bottom: 1px solid var(--tb-border-light);
   background: var(--tb-bg-2);
@@ -1105,8 +1034,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  min-width: 28px;
-  height: 28px;
+  flex: none;
+  min-width: 32px;
+  height: 32px;
   padding: 0 var(--tb-space-1);
   border: 1px solid transparent;
   border-radius: var(--tb-radius-sm);
@@ -1150,6 +1080,7 @@ onBeforeUnmount(() => {
 }
 
 .tb-sep {
+  flex: none;
   width: 1px;
   height: 16px;
   background: var(--tb-border);
@@ -1212,17 +1143,22 @@ onBeforeUnmount(() => {
   border: none;
   outline: none;
   resize: none;
-  padding: var(--tb-space-4);
+  padding: 20px;
   font-family: 'SF Mono', Menlo, Consolas, 'PingFang SC', monospace;
-  font-size: var(--tb-font-sm);
+  font-size: var(--tb-font-md);
   line-height: 1.8;
   color: var(--tb-text-1);
   background: var(--tb-bg-1);
   tab-size: 2;
 }
 
+.note-preview:empty::before {
+  content: '正文预览';
+  color: var(--tb-text-3);
+}
+.note-preview :deep(:first-child) { margin-top: 0; }
 .note-preview {
-  padding: var(--tb-space-4) var(--tb-space-5);
+  padding: 20px;
   overflow-y: auto;
   font-size: var(--tb-font-md);
   line-height: 1.78;
@@ -1306,7 +1242,7 @@ onBeforeUnmount(() => {
 .note-preview :deep(blockquote) {
   margin: 0.8em 0;
   padding: 0.2em 0 0.2em 1em;
-  border-left: 3px solid var(--tb-primary-light);
+  border-left: 3px solid var(--tb-accent);
   color: var(--tb-text-2);
 }
 
@@ -1347,117 +1283,81 @@ onBeforeUnmount(() => {
   margin: 1.4em 0;
 }
 
-.op {
-  cursor: pointer;
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-md);
+.note-no-results, .note-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+  color: var(--tb-text-2);
+  font-size: var(--tb-font-sm);
+  padding: var(--tb-space-5);
 }
-
-.op:hover {
+.note-no-results { margin-top: 12px; }
+.note-empty { height: 100%; background-image: var(--tb-dots); background-size: 18px 18px; overflow-y: auto; }
+.note-empty h2 { font-size: 18px; font-weight: 650; color: var(--tb-text-1); }
+.note-paper {
+  width: 66px;
+  height: 72px;
+  margin: 0 0 14px;
+  display: grid;
+  place-items: center;
+  background: var(--tb-bg-1);
   color: var(--tb-primary);
+  border: 2px solid currentColor;
+  border-radius: 10px;
+  transform: rotate(-6deg);
+  box-shadow: 6px 6px var(--tb-accent), 6px 6px 0 2px currentColor;
 }
-
-.op.danger:hover {
-  color: var(--tb-danger);
+.note-empty .el-button { margin-top: 8px; }
+.note-drawer-toggle, .note-close, .note-new-mobile { display: none; }
+@container (max-width: 550px) {
+  .note-editor-bar { flex-wrap: wrap; gap: 10px; padding: 12px; }
+  .note-title-input { flex-basis: 100%; }
+  .note-title-input :deep(.el-input__inner) { font-size: 18px; }
+  .note-editor-bar .save-btn { margin-left: auto; padding-inline: 10px; }
+  .mode-btn { padding: 8px 10px; }
+  .note-body.mode-split { flex-direction: column; }
+  .note-body.mode-split .note-preview { border-left: none; border-top: 1px solid var(--tb-border-light); }
+  .note-body.mode-split .note-textarea, .note-body.mode-split .note-preview { flex: 1 1 50%; min-height: 0; }
+  .note-status { padding: 8px 12px; gap: 10px; white-space: nowrap; }
+  .note-preview, .note-textarea { padding: 14px; }
+  .note-toolbar { padding: 5px 8px; }
 }
-
-.note-empty {
-  height: 100%;
-}
-
-/* ---------- 移动端 ---------- */
-/* 桌面端隐藏抽屉按钮（遮罩用 v-if 控制渲染） */
-.note-drawer-toggle {
-  display: none;
-}
-
-@media (max-width: 768px) {
-  .note-content {
-    flex-direction: column;
-  }
-
-  .note-header {
-    flex-direction: column;
-  }
-
-  /* 移动端：搜索/新建保留在页头（标题下方一行），不再只藏进抽屉 */
-  .note-header-ops {
-    width: 100%;
-    gap: var(--tb-space-2);
-  }
-
-  .note-header-ops .note-search {
-    flex: 1 1 auto;
-    width: auto;
-    min-width: 0;
-  }
-
-  .note-header-ops :deep(.el-button) {
-    flex-shrink: 0;
-  }
-
-  /* 抽屉内恢复「搜索 + 新建」顶行 */
-  .note-list-top {
-    display: flex;
-  }
-
-  .note-drawer-toggle {
-    display: inline-flex;
-  }
-
-  .note-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.4);
-    z-index: 40;
-  }
-
+@media (max-width: 950px) {
+  .note-drawer-toggle, .note-new-mobile { display: inline-flex; }
+  .note-close { display: grid; width: 38px; height: 38px; }
+  .note-backdrop { position: fixed; inset: 0; background: rgb(31 29 20 / 38%); z-index: 40; }
   .note-list {
     position: fixed;
     left: 0;
     top: 0;
     bottom: 0;
     z-index: 50;
-    width: min(78vw, 320px);
-    max-height: none;
-    overflow-y: auto;
-    overflow-x: hidden;
-    padding: var(--tb-space-3);
-    background: var(--tb-bg-1);
-    box-shadow: var(--tb-shadow-lg, 0 8px 32px rgba(0, 0, 0, 0.18));
+    width: min(86vw, 342px);
+    border-radius: 0 var(--tb-radius-lg) var(--tb-radius-lg) 0;
+    padding: var(--tb-space-4);
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+    box-shadow: var(--tb-shadow-pop);
     transform: translateX(-105%);
-    transition: transform 0.24s ease;
+    visibility: hidden;
+    transition: transform .24s ease, visibility .24s;
   }
-
-  .note-list.open {
-    transform: translateX(0);
-  }
-
-  .note-editor {
-    min-height: 460px;
-  }
-
-  .note-editor-bar {
-    flex-wrap: wrap;
-  }
-
-  .note-body.mode-split {
-    flex-direction: column;
-  }
-
-  .note-body.mode-split .note-preview {
-    border-left: none;
-    border-top: 1px solid var(--tb-border-light);
-  }
-
-  .note-body.mode-split .note-textarea,
-  .note-body.mode-split .note-preview {
-    flex: 1 1 50%;
-    min-height: 0;
-  }
-
-  .note-toolbar {
-    gap: 2px;
-  }
+  .note-list.open { transform: translateX(0); visibility: visible; }
+  .note-item-head .op { width: 36px; height: 36px; }
+  .note-desktop { display: none; }
+}
+@media (max-width: 768px) {
+  .note-header-ops :deep(.el-button) { padding-inline: 10px; }
+  .note-textarea, .note-preview { font-size: 16px; }
+  .tb-btn { height: 38px; min-width: 38px; font-size: 15px; }
+  .note-toolbar { padding: 5px 6px; }
+}
+@media (max-height: 510px) {
+  .note-status { display: none; }
+  .note-editor-bar { padding: 5px 10px; gap: 5px; }
+  .note-empty { justify-content: flex-start; }
+  .note-paper { display: none; }
 }
 </style>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Upload } from '@element-plus/icons-vue'
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import type { ImportSource, MigrationProgress } from '@/data/importLegacy'
@@ -124,7 +125,7 @@ async function run() {
 <template>
   <div class="tb-card import-card">
     <div>
-      <h3>导入原有数据</h3>
+      <h3><el-icon><Upload /></el-icon>导入原有数据</h3>
       <p>从原 Supabase 账号或本地备份复制内容，原数据会保留。</p>
     </div>
     <el-button type="primary" plain @click="open">导入数据</el-button>

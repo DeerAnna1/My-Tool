@@ -2,12 +2,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Box, Brush, Camera, Check, Clock, Delete, Download, Drizzling, EditPen, Film, Grid, Lightning, MagicStick, Moon, Picture, Postcard, Sunrise, Sunny, Upload } from '@element-plus/icons-vue'
 import { getRepository } from '@/data/repository'
 import type { ApiConfig, ImageRecord, Tool } from '@/data/types'
 import { LOCAL_STYLES, applyLocalStyle } from '@/utils/localEffects'
 import { AI_STYLES, generateAiImage } from '@/utils/aiImage'
 import { blobToDataUrl, downloadDataUrl, shrinkToDataUrl, uid, validateImageFile } from '@/utils/image'
-import { resolveIcon } from '@/utils/iconMap'
 
 const props = defineProps<{ tool: Tool }>()
 const router = useRouter()
@@ -32,6 +32,42 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const selectedApi = computed(() => apiConfigs.value.find((c) => c.id === selectedApiId.value) ?? null)
 const hasApi = computed(() => apiConfigs.value.length > 0)
 
+const selectedLocal = computed(() => LOCAL_STYLES.find(s => s.id === selectedLocalStyle.value))
+const icons: Record<string, typeof Film> = {
+  'bw-film': Film, vintage: Camera, cyberpunk: Lightning, oil: Brush,
+  sketch: EditPen, cinema: Moon, fresh: Sunrise, 'ai-anime': Sunny,
+  'ai-oil-painting': Postcard, 'ai-watercolor': Drizzling, 'ai-cyberpunk': Lightning,
+  'ai-3d': Box, 'ai-pixel': Grid
+}
+
+// 只在本机对当前照片的缩略图试色，不写入生成历史，也不调用 AI 服务。
+const samples = ref<Record<string, string>>({})
+function previewStyles(event: Event) {
+  const img = event.currentTarget as HTMLImageElement
+  if (resultDataUrl.value || img.src !== originalDataUrl.value) return
+  const side = Math.min(img.naturalWidth, img.naturalHeight)
+  if (!side) return
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 84
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return
+  try {
+    ctx.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 84, 84)
+    const source = ctx.getImageData(0, 0, 84, 84)
+    const preview: Record<string, string> = {}
+    for (const style of LOCAL_STYLES) {
+      const copy = new ImageData(new Uint8ClampedArray(source.data), 84, 84)
+      style.apply(copy.data, 84, 84)
+      ctx.putImageData(copy, 0, 0)
+      preview[style.id] = canvas.toDataURL('image/jpeg', 0.84)
+    }
+    samples.value = preview
+  } catch {
+    // 某些内置浏览器可能禁用 Canvas 读取，仍可使用风格图标。
+    samples.value = {}
+  }
+}
+
 /* ---------- 上传 ---------- */
 function acceptFile(file: File | undefined | null): void {
   if (!file) return
@@ -42,6 +78,7 @@ function acceptFile(file: File | undefined | null): void {
   }
   const reader = new FileReader()
   reader.onload = () => {
+    samples.value = {}
     originalDataUrl.value = reader.result as string
     originalBlob.value = file
     resultDataUrl.value = ''
@@ -68,6 +105,7 @@ async function generate(): Promise<void> {
     return
   }
   generating.value = true
+  showOriginal.value = false
   resultDataUrl.value = ''
   try {
     if (engineTab.value === 'local') {
@@ -176,433 +214,317 @@ onMounted(loadHistory)
 
 <template>
   <div class="im-tool tb-tool-layout">
-    <!-- 头部 -->
-    <div class="im-header">
-      <div>
-        <div class="tb-page-title">🎨 {{ tool.name }}</div>
-      </div>
-    </div>
-
+    <div class="im-header"><h1 class="tb-page-title">{{ tool.name }}</h1></div>
     <div class="im-scroll">
-      <!-- 上传区 -->
-      <div class="tb-card im-card">
-        <div class="im-card-title">① 上传照片</div>
-        <div
-          v-if="!originalDataUrl"
-          class="im-drop"
-          :class="{ over: dragOver }"
-          @click="fileInput?.click()"
-          @dragover.prevent="dragOver = true"
-          @dragleave="dragOver = false"
-          @drop.prevent="onDrop"
-        >
-          <el-icon :size="42" color="var(--tb-text-3)"><component :is="resolveIcon('UploadFilled')" /></el-icon>
-          <p class="im-drop-text">点击选择 或 拖拽照片到这里</p>
-          <p class="im-drop-hint">支持 JPG / PNG / WebP，最大 10MB</p>
-        </div>
-        <div v-else class="im-preview">
-          <img :src="showOriginal ? originalDataUrl : (resultDataUrl || originalDataUrl)" alt="预览" class="im-preview-img" />
-          <div class="im-preview-side">
-            <div class="im-file-meta">
-              <template v-if="resultDataUrl">
-                <el-tag :type="resultEngine === 'ai' ? 'warning' : 'success'" size="small">
-                  {{ resultEngine === 'ai' ? 'AI 生成' : '本地特效' }} · {{ resultStyleName }}
-                </el-tag>
-                <div class="im-switch-row">
-                  <el-switch v-model="showOriginal" active-text="原图" inactive-text="效果" size="small" />
-                </div>
-              </template>
-              <el-tag v-else type="info" size="small">原图就绪，请选择风格生成</el-tag>
-            </div>
-            <div class="im-preview-actions">
-              <el-button size="small" @click="fileInput?.click()">换一张</el-button>
-              <el-button v-if="resultDataUrl" size="small" type="primary" :icon="resolveIcon('Download')" @click="downloadResult">
-                下载大图
-              </el-button>
-            </div>
+      <div class="im-workspace">
+        <section class="tb-card im-card im-stage">
+          <div class="im-heading">
+            <h2>{{ originalDataUrl ? '照片预览' : '添加照片' }}</h2>
+            <el-button v-if="originalDataUrl" :icon="Upload" :disabled="generating" @click="fileInput?.click()">换一张</el-button>
           </div>
-        </div>
-        <input ref="fileInput" type="file" accept="image/jpeg,image/png,image/webp" style="display: none" @change="onPick" />
-      </div>
-
-      <!-- 风格选择 -->
-      <div class="tb-card im-card">
-        <div class="im-card-title-row">
-          <div class="im-card-title">② 选择风格</div>
-          <el-radio-group v-model="engineTab" size="small">
-            <el-radio-button value="local">⚡ 本地特效（免密钥）</el-radio-button>
-            <el-radio-button value="ai" :disabled="false">🤖 AI 生成</el-radio-button>
-          </el-radio-group>
-        </div>
-
-        <!-- 本地特效 -->
-        <div v-if="engineTab === 'local'" class="im-styles">
-          <div
-            v-for="s in LOCAL_STYLES"
-            :key="s.id"
-            class="im-style"
-            :class="{ active: selectedLocalStyle === s.id }"
-            @click="selectedLocalStyle = s.id"
+          <button
+            v-if="!originalDataUrl" type="button" class="im-drop" :class="{ over: dragOver }"
+            @click="fileInput?.click()" @dragover.prevent="dragOver = true"
+            @dragleave="dragOver = false" @drop.prevent="onDrop"
           >
-            <div class="im-style-emoji">{{ s.emoji }}</div>
-            <div class="im-style-name">{{ s.name }}</div>
-            <div class="im-style-desc">{{ s.desc }}</div>
+            <span class="im-paper" aria-hidden="true">
+              <el-icon :size="40"><Picture /></el-icon>
+            </span>
+            <strong>{{ dragOver ? '松开即可添加' : '点击选择照片' }}</strong>
+            <span class="im-drop-hint"><span class="drag-help">也可以将照片拖到这里<br /></span>JPG、PNG 或 WebP，最大 10 MB</span>
+          </button>
+          <div v-else class="im-preview">
+            <div class="im-preview-canvas">
+              <img :src="showOriginal ? originalDataUrl : (resultDataUrl || originalDataUrl)" @load="previewStyles"
+                :alt="showOriginal || !resultDataUrl ? '原图' : resultStyleName + '效果预览'" />
+            </div>
+            <div v-if="resultDataUrl" class="im-preview-actions">
+              <strong class="im-result-label">{{ resultStyleName }}</strong>
+              <el-switch v-model="showOriginal" active-text="查看原图" />
+              <el-button type="primary" :icon="Download" @click="downloadResult">下载大图</el-button>
+            </div>
           </div>
-        </div>
+          <input ref="fileInput" type="file" accept="image/jpeg,image/png,image/webp" hidden @change="onPick" />
+        </section>
 
-        <!-- AI 风格 -->
-        <div v-else class="im-ai-wrap">
-          <div v-if="!hasApi" class="im-ai-empty">
-            <el-alert type="info" :closable="false" show-icon>
-              <template #title>尚未配置 AI API 密钥</template>
-              请在「设置」里添加或补全图像生成服务的密钥。本地特效可直接使用。
-            </el-alert>
-            <el-button type="primary" plain size="small" class="im-ai-go" @click="router.push({ name: 'settings' })">
-              前往设置
-            </el-button>
+        <section class="tb-card im-card im-options">
+          <div class="im-heading">
+            <h2>选择风格</h2>
+            <el-radio-group v-model="engineTab" :disabled="generating" aria-label="处理方式">
+              <el-radio-button value="local">本地特效</el-radio-button>
+              <el-radio-button value="ai">AI 生成</el-radio-button>
+            </el-radio-group>
+          </div>
+          <div v-if="engineTab === 'ai' && !hasApi" class="im-empty">
+            <el-icon :size="30"><MagicStick /></el-icon>
+            <strong>配置 AI 服务后即可使用</strong>
+            <p>在设置中添加图像生成服务的密钥，或直接使用本地特效。</p>
+            <el-button type="primary" @click="router.push({ name: 'settings' })">前往设置</el-button>
           </div>
           <template v-else>
-            <div class="im-api-select">
-              <span class="im-api-label">使用 API：</span>
-              <el-select v-model="selectedApiId" size="small" style="max-width: 320px">
-                <el-option v-for="c in apiConfigs" :key="c.id" :value="c.id" :label="`${c.name}（${c.provider}）`" />
-              </el-select>
-            </div>
+            <el-select v-if="engineTab === 'ai'" v-model="selectedApiId" :disabled="generating" aria-label="图像生成服务" placeholder="选择图像生成服务">
+              <el-option v-for="c in apiConfigs" :key="c.id" :value="c.id" :label="`${c.name}（${c.provider}）`" />
+            </el-select>
             <div class="im-styles">
-              <div
-                v-for="s in AI_STYLES"
-                :key="s.id"
-                class="im-style ai"
-                :class="{ active: selectedAiStyle === s.id }"
-                @click="selectedAiStyle = s.id"
+              <button
+                v-for="s in (engineTab === 'local' ? LOCAL_STYLES : AI_STYLES)"
+                :key="s.id" class="im-style" :disabled="generating" type="button"
+                :aria-pressed="(engineTab === 'local' ? selectedLocalStyle : selectedAiStyle) === s.id"
+                :title="'desc' in s ? s.desc : s.name"
+                @click="engineTab === 'local' ? selectedLocalStyle = s.id : selectedAiStyle = s.id"
               >
-                <div class="im-style-emoji">{{ s.emoji }}</div>
-                <div class="im-style-name">{{ s.name }}</div>
-                <div class="im-style-desc">AI 重新创作</div>
-              </div>
+                <img v-if="samples[s.id]" class="im-sample" :src="samples[s.id]" alt="" />
+                <span v-else class="im-sample" :class="s.id">
+                  <el-icon :size="20"><component :is="icons[s.id] || Picture" /></el-icon>
+                </span>
+                <span>{{ s.name }}</span>
+                <el-icon class="im-tick"><Check /></el-icon>
+              </button>
+            </div>
+            <div class="im-generate">
+              <p v-if="engineTab === 'local'">{{ selectedLocal?.desc }}。本地处理，无需密钥。</p>
+              <p v-else>生成时，照片将发送给所选的 AI 服务商。</p>
+              <el-button
+                type="primary" size="large" :icon="MagicStick" :loading="generating"
+                :disabled="!originalDataUrl" @click="generate"
+              >
+                {{ generating ? '生成中…' : engineTab === 'local' ? '生成效果图' : 'AI 生成风格图' }}
+              </el-button>
             </div>
           </template>
-        </div>
-
-        <div class="im-generate-row">
-          <el-button
-            type="primary"
-            size="large"
-            class="im-generate-btn"
-            :loading="generating"
-            :disabled="engineTab === 'ai' && !hasApi"
-            @click="generate"
-          >
-            <el-icon v-if="!generating" style="margin-right: 6px"><component :is="resolveIcon('MagicStick')" /></el-icon>
-            {{ generating ? '生成中…' : engineTab === 'local' ? '立即生成效果' : 'AI 生成风格图' }}
-          </el-button>
-        </div>
+        </section>
       </div>
 
-      <!-- 历史 -->
-      <div class="tb-card im-card">
-        <div class="im-card-title-row">
-          <div class="im-card-title">③ 生成历史</div>
-          <el-button v-if="history.length" size="small" text type="danger" @click="clearHistory">清空</el-button>
+      <section class="tb-card im-card">
+        <div class="im-heading">
+          <h2>生成历史</h2>
+          <el-button v-if="history.length" text type="danger" :icon="Delete" @click="clearHistory">清空历史</el-button>
         </div>
         <div v-if="history.length" class="im-history">
-          <div v-for="rec in history" :key="rec.id" class="im-rec">
+          <article v-for="rec in history" :key="rec.id" class="im-rec">
             <div class="im-rec-imgs">
-              <img :src="rec.original_url" class="im-rec-img" title="原图" alt="原图" />
-              <span class="im-rec-arrow">→</span>
-              <img :src="rec.result_url" class="im-rec-img result" title="效果" alt="效果" />
+              <figure><img :src="rec.original_url" loading="lazy" alt="原图" /><figcaption>原图</figcaption></figure>
+              <figure><img :src="rec.result_url" loading="lazy" alt="效果" /><figcaption>效果</figcaption></figure>
             </div>
             <div class="im-rec-meta">
-              <span class="im-rec-name tb-ellipsis">{{ rec.style_name }}</span>
-              <span class="im-rec-time">{{ timeLabel(rec.created_at) }}</span>
+              <div>
+                <strong class="tb-ellipsis">{{ rec.style_name }}</strong>
+                <time :datetime="rec.created_at">{{ timeLabel(rec.created_at) }}</time>
+              </div>
+              <button type="button" :aria-label="'下载' + rec.style_name + '图片'" title="下载" @click="downloadHistoryItem(rec)">
+                <el-icon><Download /></el-icon>
+              </button>
+              <button type="button" class="danger" :aria-label="'删除' + rec.style_name + '记录'" title="删除" @click="deleteRecord(rec.id)">
+                <el-icon><Delete /></el-icon>
+              </button>
             </div>
-            <div class="im-rec-actions">
-              <el-icon class="op" title="下载" @click="downloadHistoryItem(rec)"><component :is="resolveIcon('Download')" /></el-icon>
-              <el-icon class="op danger" title="删除" @click="deleteRecord(rec.id)"><component :is="resolveIcon('Delete')" /></el-icon>
-            </div>
-          </div>
+          </article>
         </div>
-        <el-empty v-else description="还没有生成记录" :image-size="70" />
-      </div>
+        <p v-else class="im-no-history"><el-icon :size="18"><Clock /></el-icon>生成后的照片会保存在这里</p>
+      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.im-header {
-  flex-shrink: 0;
-}
-
+.im-header { flex-shrink: 0; }
 .im-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  container-type: inline-size;
+  padding: 1px 2px var(--tb-space-4);
+}
+.im-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(390px, 42%, 520px);
+  gap: var(--tb-space-4);
+  margin-bottom: var(--tb-space-4);
+}
+.im-card {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: var(--tb-space-4);
+  padding: clamp(16px, 2cqi, 24px);
 }
-
-.im-card {
-  padding: var(--tb-space-4);
-}
-
-.im-card-title {
-  font-size: var(--tb-font-lg);
-  font-weight: 600;
-  margin-bottom: var(--tb-space-3);
-}
-
-.im-card-title-row {
+.im-heading, .im-preview-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: var(--tb-space-3);
-  gap: var(--tb-space-3);
   flex-wrap: wrap;
+  gap: 10px;
 }
-
-/* 上传区 */
-.im-drop {
-  border: 2px dashed var(--tb-border);
-  border-radius: var(--tb-radius-lg);
-  padding: var(--tb-space-6);
-  text-align: center;
-  cursor: pointer;
-  transition: all 0.2s;
-  background: var(--tb-bg-2);
+.im-heading { min-height: 36px; }
+.im-heading h2, .im-empty strong {
+  font-size: 17px;
+  font-weight: 650;
 }
-
-.im-drop:hover,
-.im-drop.over {
-  border-color: var(--tb-primary-light);
-  background: var(--tb-primary-bg);
-}
-
-.im-drop-text {
-  margin-top: var(--tb-space-3);
-  color: var(--tb-text-2);
-  font-size: var(--tb-font-md);
-}
-
-.im-drop-hint {
-  margin-top: var(--tb-space-1);
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-xs);
-}
-
-.im-preview {
+.im-heading :deep(.el-radio-button__inner) { padding-inline: 14px; }
+.im-drop, .im-preview-canvas {
+  position: relative;
+  flex: 1;
   display: flex;
-  gap: var(--tb-space-4);
-  align-items: stretch;
-}
-
-.im-preview-img {
-  max-height: 380px;
-  max-width: min(560px, 100%);
-  border-radius: var(--tb-radius-md);
-  object-fit: contain;
-  background: var(--tb-bg-2);
-}
-
-.im-preview-side {
-  display: flex;
-  flex-direction: column;
+  align-items: center;
   justify-content: center;
-  gap: var(--tb-space-3);
-  min-width: 160px;
+  background: var(--tb-bg-2);
+  border-radius: var(--tb-radius-lg);
+  min-height: 268px;
+  overflow: hidden;
 }
-
-.im-file-meta {
-  display: flex;
+.im-drop {
+  width: 100%;
   flex-direction: column;
   gap: var(--tb-space-2);
+  padding: var(--tb-space-5);
+  border: 1.5px dashed var(--tb-border);
+  background-image: radial-gradient(var(--tb-border-light) 0.95px, transparent 1px);
+  background-size: 16px 16px;
+  cursor: pointer;
+  font: inherit;
+  color: var(--tb-text-1);
+  transition: background-color .18s, border-color .18s;
 }
-
-.im-switch-row {
-  display: flex;
+.im-drop > * { pointer-events: none; }
+.im-drop:hover, .im-drop.over { background-color: var(--tb-primary-bg); border-color: var(--tb-primary); }
+.im-drop strong { font-size: 17px; }
+.im-paper {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 78px;
+  height: 66px;
+  margin-bottom: 16px;
+  background: var(--tb-bg-1);
+  border: 2px solid currentColor;
+  border-radius: 10px;
+  box-shadow: -7px 6px var(--tb-accent), -7px 6px 0 2px currentColor;
+  transform: rotate(6deg);
+  transition: transform .18s;
 }
-
-.im-preview-actions {
+.im-drop:hover .im-paper, .im-drop.over .im-paper { transform: rotate(0) translateY(-4px); }
+.im-drop-hint, .im-generate p, .im-empty p, .im-no-history {
+  font-size: 14px;
+  color: var(--tb-text-2);
+  line-height: 1.7;
+}
+.im-preview { display: flex; flex: 1; flex-direction: column; gap: 12px; }
+.im-preview-canvas img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.im-result-label { font-size: 15px; }
+.im-preview-actions :deep(.el-switch__label) { color: var(--tb-text-2); }
+.im-empty {
+  flex: 1;
   display: flex;
   flex-direction: column;
-  gap: var(--tb-space-2);
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  border-radius: var(--tb-radius-lg);
+  background: var(--tb-bg-2);
 }
-
-/* 风格网格 */
+.im-empty p { max-width: 280px; }
 .im-styles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
-  gap: var(--tb-space-3);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
-
 .im-style {
-  border: 2px solid var(--tb-border-light);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-3);
-  text-align: center;
-  cursor: pointer;
-  transition: all 0.16s;
-  background: var(--tb-bg-1);
-}
-
-.im-style:hover {
-  border-color: var(--tb-primary-light);
-  transform: translateY(-2px);
-}
-
-.im-style.active {
-  border-color: var(--tb-primary);
-  background: var(--tb-primary-bg);
-  box-shadow: 0 0 0 3px var(--tb-primary-bg);
-}
-
-.im-style-emoji {
-  font-size: 30px;
-  line-height: 1.2;
-}
-
-.im-style-name {
-  margin-top: var(--tb-space-2);
-  font-weight: 600;
-  font-size: var(--tb-font-md);
-}
-
-.im-style-desc {
-  margin-top: var(--tb-space-1);
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-  line-height: 1.4;
-}
-
-.im-ai-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-3);
-}
-
-.im-ai-empty {
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-3);
-  align-items: flex-start;
-}
-
-.im-api-select {
   display: flex;
   align-items: center;
-  gap: var(--tb-space-2);
-  font-size: var(--tb-font-sm);
-  color: var(--tb-text-2);
-}
-
-.im-generate-row {
-  margin-top: var(--tb-space-4);
-  text-align: center;
-}
-
-.im-generate-btn {
-  min-width: 260px;
-  height: 46px;
-  font-size: var(--tb-font-lg);
-}
-
-/* 历史 */
-.im-history {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: var(--tb-space-3);
-}
-
-.im-rec {
-  border: 1px solid var(--tb-border-light);
-  border-radius: var(--tb-radius-md);
-  padding: var(--tb-space-3);
-  display: flex;
-  flex-direction: column;
-  gap: var(--tb-space-2);
   position: relative;
+  gap: 10px;
+  padding: 9px;
+  color: var(--tb-text-1);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  border: 1px solid var(--tb-border);
+  border-radius: 12px;
+  background: var(--tb-bg-1);
+  cursor: pointer;
+  transition: background-color .16s, border-color .16s;
 }
-
-.im-rec-imgs {
+.im-style:not(:disabled):hover { border-color: var(--tb-text-2); }
+.im-style:disabled { cursor: progress; }
+.im-style[aria-pressed="true"] { border-color: var(--tb-primary); background: var(--tb-primary-bg); }
+.im-sample {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  background: var(--tb-bg-2);
+  border-radius: 8px;
+}
+.im-sample.bw-film { background: #e6e5e3; }
+.im-sample.vintage, .im-sample.ai-oil-painting { background: #f9e3c9; }
+.im-sample.cyberpunk, .im-sample.ai-cyberpunk { background: #ebdcff; }
+.im-sample.oil, .im-sample.ai-watercolor { background: #ffe1d4; }
+.im-sample.cinema, .im-sample.ai-pixel { background: #d3ebe9; }
+.im-sample.fresh, .im-sample.ai-anime { background: #e3efcf; }
+.im-sample.ai-3d { background: var(--tb-primary-bg); }
+.im-tick { display: none; margin-left: auto; margin-right: 2px; }
+.im-style[aria-pressed="true"] .im-tick { display: inline-flex; }
+.im-generate { margin-top: auto; }
+.im-generate :deep(.el-button) { width: 100%; min-height: 46px; margin-top: 12px; }
+.im-history { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 272px), 1fr)); gap: 16px; }
+.im-rec { display: grid; gap: 12px; }
+.im-rec-imgs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; border-radius: 12px; overflow: hidden; }
+.im-rec-imgs figure { position: relative; }
+.im-rec-imgs img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; background: var(--tb-bg-2); }
+.im-rec-imgs figcaption {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: white;
+  background: rgb(32 30 25 / 68%);
+}
+.im-rec-meta, .im-no-history {
   display: flex;
   align-items: center;
-  gap: var(--tb-space-2);
+  gap: 6px;
 }
-
-.im-rec-img {
-  width: calc(50% - 10px);
-  aspect-ratio: 1;
-  object-fit: cover;
-  border-radius: var(--tb-radius-sm);
-}
-
-.im-rec-img.result {
-  border: 2px solid var(--tb-primary-bg);
-}
-
-.im-rec-arrow {
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-md);
-}
-
-.im-rec-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--tb-space-2);
-  font-size: var(--tb-font-xs);
-  color: var(--tb-text-3);
-}
-
-.im-rec-name {
-  font-weight: 600;
+.im-rec-meta > div { min-width: 0; flex: 1; }
+.im-rec-meta strong { font-size: 15px; display: block; }
+.im-rec-meta time { display: block; color: var(--tb-text-3); font-size: 13px; margin-top: 4px; }
+.im-rec-meta button {
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 9px;
+  background: var(--tb-bg-2);
   color: var(--tb-text-2);
-}
-
-.im-rec-actions {
-  position: absolute;
-  top: var(--tb-space-2);
-  right: var(--tb-space-2);
-  display: flex;
-  gap: var(--tb-space-2);
-  opacity: 0;
-  transition: opacity 0.16s;
-  background: rgba(255, 255, 255, 0.9);
-  border-radius: 999px;
-  padding: 2px var(--tb-space-2);
-}
-
-.im-rec:hover .im-rec-actions {
-  opacity: 1;
-}
-
-.op {
   cursor: pointer;
-  color: var(--tb-text-3);
-  font-size: var(--tb-font-md);
+  width: 38px;
+  height: 38px;
+  font-size: 18px;
 }
-
-.op:hover {
-  color: var(--tb-primary);
+.im-rec-meta button:hover { color: var(--tb-primary); background: var(--tb-primary-bg); }
+.im-rec-meta .danger:hover { color: var(--tb-danger); background: var(--el-color-danger-light-9); }
+.im-no-history { justify-content: center; padding: 22px 0; gap: 10px; }
+@container (max-width: 795px) {
+  .im-workspace { grid-template-columns: minmax(0, 1fr); }
+  .im-drop { min-height: 214px; }
+  .im-preview-canvas { min-height: clamp(220px, 55cqi, 350px); }
+  .im-styles { grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); }
+  .im-options { gap: 12px; }
 }
-
-.op.danger:hover {
-  color: var(--tb-danger);
+@container (max-width: 410px) {
+  .im-styles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .im-style { gap: 6px; padding: 8px 6px; min-height: 50px; }
+  .im-sample { width: 32px; height: 32px; }
+  .im-tick { margin-right: 0; font-size: 13px; }
+  .im-heading :deep(.el-radio-button__inner) { padding: 9px; }
 }
-
-@media (max-width: 768px) {
-  .im-preview {
-    flex-direction: column;
-  }
-
-  .im-preview-side {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-  }
-
-  .im-preview-actions {
-    flex-direction: row;
-  }
+@container (max-width: 325px) {
+  .im-tick { position: absolute; top: -4px; right: -3px; border-radius: 50%; background: var(--tb-accent); padding: 2px; width: 16px; height: 16px; }
+  .im-style { font-size: 13px; }
 }
+@media (hover: none) { .drag-help { display: none; } }
+@media (prefers-reduced-motion: reduce) { .im-paper { transition: none; } }
 </style>

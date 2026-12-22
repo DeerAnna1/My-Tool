@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Lock } from '@element-plus/icons-vue'
 import { onBeforeUnmount, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { changePassword, createRecoveryCode, signOut } from '@/data/account'
@@ -75,7 +76,7 @@ async function copyCode() {
 <template>
   <section class="tb-card security">
     <div class="row">
-      <h3>账号安全</h3>
+      <h3><el-icon><Lock /></el-icon>账号安全</h3>
       <el-button type="danger" plain size="small" @click="signOut()">退出登录</el-button>
     </div>
     <p>忘记密码时，可使用一次性恢复码重设密码。建议提前生成并保存到密码管理器。</p>
